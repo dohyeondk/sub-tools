@@ -1,6 +1,7 @@
 import traceback
 
 from sub_tools.intelligence.pipeline import transcribe, translate
+from sub_tools.intelligence.usage import report_usage
 from sub_tools.media.dubber import dub
 
 from .arguments.parser import build_parser, parse_args
@@ -12,6 +13,9 @@ from .config import (
 from .media.converter import download_from_url, media_to_signature, video_to_audio
 from .system.console import error, header, warning
 from .system.file import ensure_output_directory
+
+
+AI_TASKS = ("transcribe", "translate", "dub")
 
 
 def main():
@@ -98,3 +102,6 @@ def main():
         if config.debug:
             traceback.print_exc()
         exit(1)
+    finally:
+        if any(task in config.tasks for task in AI_TASKS):
+            report_usage()
