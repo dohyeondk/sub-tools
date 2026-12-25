@@ -29,13 +29,18 @@ from dataclasses import dataclass
 from ..config import Config, config as default_config
 
 # The only timestamp spelling that is actually valid.
-STAMP = r"\d{2}:\d{2}:\d{2},\d{3}"
+STAMP = r"\d{2}:[0-5]\d:[0-5]\d,\d{3}"
 CUE_LINE = re.compile(rf"^(?P<start>{STAMP}) --> (?P<end>{STAMP})$")
 
 # Anything a model might have meant as a timestamp, however badly spelled. Used
-# to spot timestamps hiding where subtitle text belongs.
-STAMP_LIKE = re.compile(r"^\s*[\d:,.]{6,}\s*(-->.*)?$")
+# to spot timestamps hiding where subtitle text belongs. Requiring a colon keeps
+# ordinary numbers, currency amounts, and dates (e.g. "1,000,000", "01.02.2026")
+# and clock times with trailing punctuation (e.g. "12:30.") out of the net.
+STAMP_LIKE = re.compile(
+    r"^\s*(?:\d{1,3}:\d{2}(?::\d{2})?[,.:]\d{1,3}|\d{1,3}:\d{2}:\d{2})\s*(?:-->.*)?$"
+)
 ARROW = re.compile(r"-->")
+MATCH_TOLERANCE_SECONDS = 1.0
 
 
 class SubtitleValidationError(Exception):
@@ -93,6 +98,15 @@ def parse_strict(content: str) -> tuple[list[Cue], list[str]]:
             )
             continue
 
+        try:
+            start = _seconds(match["start"])
+            end = _seconds(match["end"])
+        except ValueError:
+            errors.append(
+                f"block {position} has a malformed timestamp: {rows[1].strip()!r}"
+            )
+            continue
+
         body = rows[2:]
         stray = [row for row in body if ARROW.search(row) or STAMP_LIKE.match(row)]
         if stray:
@@ -104,8 +118,8 @@ def parse_strict(content: str) -> tuple[list[Cue], list[str]]:
         cues.append(
             Cue(
                 index=int(rows[0].strip()),
-                start=_seconds(match["start"]),
-                end=_seconds(match["end"]),
+                start=start,
+                end=end,
                 text="\n".join(body).strip(),
             )
         )
@@ -119,7 +133,7 @@ def find_problems(
     content: str,
     duration: float | None = None,
     reference: str | None = None,
-    config: Config = None,
+    config: Config | None = None,
 ) -> tuple[list[str], list[str]]:
     """
     Return (errors, warnings) for the given subtitle content.
@@ -148,7 +162,7 @@ def validate_subtitles(
     content: str,
     duration: float | None = None,
     reference: str | None = None,
-    config: Config = None,
+    config: Config | None = None,
 ) -> list[str]:
     """
     Raise SubtitleValidationError if the content is unusable, else return warnings.
@@ -243,19 +257,58 @@ def _reference_errors(
             f"translation has {len(cues) - len(source)} more subtitles than the source"
         ]
 
+    drifted = _find_drifted(source, cues)
+    if drifted:
+        return [
+            f"{len(drifted)} subtitle(s) moved away from the source timings, "
+            f"first at #{drifted[0]}"
+        ]
+    return []
+
+
+def _has_drifted(original: Cue, translated: Cue) -> bool:
+    return (
+        abs(original.start - translated.start) > 0.001
+        or abs(original.end - translated.end) > 0.001
+    )
+
+
+def _find_drifted(source: list[Cue], cues: list[Cue]) -> list[int]:
+    """
+    Find translated cues whose timings moved away from their source cue.
+
+    When counts match, compare cues positionally. When a translation dropped a
+    few cues within tolerance, align each translated cue monotonically to the
+    closest remaining source cue by start time.
+    """
     if len(source) == len(cues):
-        drifted = [
+        return [
             translated.index
             for original, translated in zip(source, cues)
-            if abs(original.start - translated.start) > 0.001
-            or abs(original.end - translated.end) > 0.001
+            if _has_drifted(original, translated)
         ]
-        if drifted:
-            return [
-                f"{len(drifted)} subtitle(s) moved away from the source timings, "
-                f"first at #{drifted[0]}"
-            ]
-    return []
+
+    drifted: list[int] = []
+    position = 0
+    for translated in cues:
+        best: tuple[float, int] | None = None
+        scan = position
+        while scan < len(source):
+            distance = abs(source[scan].start - translated.start)
+            if best is None or distance < best[0]:
+                best = (distance, scan)
+            if source[scan].start > translated.start + MATCH_TOLERANCE_SECONDS:
+                break
+            scan += 1
+
+        if best is None or best[0] > MATCH_TOLERANCE_SECONDS:
+            drifted.append(translated.index)
+            continue
+
+        if _has_drifted(source[best[1]], translated):
+            drifted.append(translated.index)
+        position = best[1] + 1
+    return drifted
 
 
 def _reference_warnings(cues: list[Cue], reference: str | None) -> list[str]:
@@ -305,4 +358,7 @@ def _seconds(stamp: str) -> float:
     """
     clock, milliseconds = stamp.split(",")
     hours, minutes, seconds = (int(part) for part in clock.split(":"))
-    return hours * 3600 + minutes * 60 + seconds + int(milliseconds) / 1000
+    ms = int(milliseconds)
+    if not (0 <= minutes < 60 and 0 <= seconds < 60 and 0 <= ms < 1000):
+        raise ValueError(f"timestamp out of range: {stamp!r}")
+    return hours * 3600 + minutes * 60 + seconds + ms / 1000
