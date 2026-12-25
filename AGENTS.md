@@ -172,8 +172,12 @@ src/sub_tools/
 ├── main.py              # Pipeline orchestration
 ├── config.py            # Configuration dataclass
 ├── arguments/           # CLI parsing
+├── evaluation/          # Reference-based subtitle evaluation
+│   ├── cli.py           # sub-tools-eval command-line wrapper
+│   └── transcription.py # subtitle-edit-rate metric integration
 ├── intelligence/        # Transcription and translation
 │   ├── pipeline.py      # Provider-agnostic prompts + repair/validate loop
+│   ├── retry.py         # Shared exponential backoff helper
 │   ├── gemini.py        # Google/Gemini provider (generate + TTS)
 │   ├── openai.py        # OpenAI provider (generate + TTS)
 │   ├── anthropic.py     # Anthropic text provider
@@ -189,17 +193,30 @@ src/sub_tools/
 - **openai**: OpenAI API for transcription, translation, and TTS (used for gpt-* models)
 - **anthropic**: Anthropic Messages API for text-only subtitle translation
 - **openrouter**: OpenRouter's unified model, STT, and TTS SDK
+- **subtitle-edit-rate**: Pinned (`0.4.0`) reference-based subtitle evaluation metrics (SubER, AS-*, t-*)
 - **rich**: Terminal UI and progress bars
 - **ffmpeg** (system dependency): Video/audio conversion and dub assembly
 - **pycountry**: Language code handling
+- **dev dependencies**: `pytest`, `pytest-asyncio`, and `ruff` (`audioop-lts` was removed)
 
 ## Testing
 
 Test coverage focuses on the parts that decide whether output ships:
+- `test_anthropic_provider.py`: Anthropic audio flags and client reuse/cleanup
+- `test_cli_validation.py`: CLI argument validation and Rich markup escaping
+- `test_config.py`: provider selection from model name and CLI options
+- `test_converter.py`: media download/conversion, duration fallback, and missing Shazam handling (live HLS test marked `slow`)
+- `test_directory.py`: output directory creation and path handling
+- `test_dubber.py`: dub timing decisions (slots, gaps, tempo, speakable text) and runtime guards
+- `test_env_default.py`: `EnvDefault` fallback and `main()` diagnostics
+- `test_evaluation.py`: `sub-tools-eval` metrics, Markdown escaping, CLI output, and eval corpus downloads
+- `test_gemini_provider.py`: Gemini provider retries, TTS, upload lifecycle, and client reuse
+- `test_language.py`: ISO 639-1, ISO 639-3, and BCP-47 language name lookup
+- `test_openai_provider.py`: OpenAI compression temp-file cleanup, realtime routing, and client reuse/cleanup
+- `test_openrouter_provider.py`: OpenRouter compression cleanup, `accepts_audio` hints, and SDK retry config
+- `test_pipeline.py`: atomic writes, retry exhaustion, Anthropic refusal, bounded concurrency, and cancellation
+- `test_provider_selection.py`: explicit provider selection, API keys, and OpenRouter routing/SRT conversion
 - `test_repair.py`: every malformed shape a model actually returned
 - `test_validator.py`: what must be rejected, including files a lenient parser accepts
-- `test_dubber.py`: dub timing decisions (slots, gaps, tempo, speakable text)
-- `test_config.py`: provider and API-key selection
-- `test_directory.py`: File path handling
 
 No integration tests for transcription (would require an API key and real audio).

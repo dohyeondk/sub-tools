@@ -154,6 +154,7 @@ This project uses semantic versioning (MAJOR.MINOR.PATCH). The version is mainta
 
 - [ ] Update version in `pyproject.toml`
 - [ ] Run `uv sync` to update the lock file
+- [ ] Run `uv run ruff check .` and `uv run ruff format --check .`
 - [ ] Commit both `pyproject.toml` and `uv.lock`
 - [ ] Create and push a git tag
 - [ ] Create a GitHub release with changelog
