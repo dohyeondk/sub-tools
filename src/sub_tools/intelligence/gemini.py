@@ -7,12 +7,12 @@ only talks to the API.
 
 import asyncio
 import atexit
-from datetime import datetime, timezone
+import contextlib
 import io
 import os
 import time
 import wave
-from typing import Optional
+from datetime import datetime, timezone
 
 from google import genai
 from google.api_core import exceptions as google_exceptions
@@ -69,10 +69,8 @@ def _delete_remote_file(client: genai.Client, file_obj: types.File) -> None:
     name = getattr(file_obj, "name", None)
     if not name:
         return
-    try:
+    with contextlib.suppress(Exception):
         client.files.delete(name=name)
-    except Exception:
-        pass
 
 
 def cleanup_uploaded_files() -> None:
@@ -213,10 +211,10 @@ def prepare_audio() -> types.File:
 
 async def generate(
     system_instruction: str,
-    text: Optional[str] = None,
+    text: str | None = None,
     with_audio: bool = True,
     thinking_level: str | None = None,
-) -> Optional[str]:
+) -> str | None:
     """
     Ask Gemini once for subtitles, retrying only transient server-side failures.
 
@@ -225,7 +223,7 @@ async def generate(
     """
     client = _get_client()
 
-    parts = [prepare_audio()] if with_audio else []
+    parts: list[types.File | types.Part] = [prepare_audio()] if with_audio else []
     if text:
         parts.append(types.Part.from_text(text=text))
 

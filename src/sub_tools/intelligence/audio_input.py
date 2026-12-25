@@ -1,10 +1,11 @@
 """Shared audio compression, temp-file lifecycle, and base64 encoding helpers."""
 
 import base64
-from collections.abc import Callable
+import contextlib
 import os
 import subprocess
 import tempfile
+from collections.abc import Callable
 
 from ..system.console import info
 
@@ -25,10 +26,8 @@ def extension(path: str) -> str:
 
 def remove_temp_file(path: str, temp_files: set[str]) -> None:
     """Delete a tracked temporary audio file if it exists and forget its path."""
-    try:
+    with contextlib.suppress(OSError):
         os.unlink(path)
-    except OSError:
-        pass
     temp_files.discard(path)
 
 
@@ -80,7 +79,7 @@ def compress(
         remove_temp_file(compressed, temp_files)
         stderr = (
             error.stderr.decode(errors="replace")
-            if getattr(error, "stderr", None)
+            if isinstance(error, subprocess.CalledProcessError) and error.stderr
             else str(error)
         )
         raise RuntimeError(

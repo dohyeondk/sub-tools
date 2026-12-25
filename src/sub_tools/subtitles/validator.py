@@ -26,7 +26,8 @@ stylistic: unusual, often correct, always kept.
 import re
 from dataclasses import dataclass
 
-from ..config import Config, config as default_config
+from ..config import Config
+from ..config import config as default_config
 
 # The only timestamp spelling that is actually valid.
 STAMP = r"\d{2}:[0-5]\d:[0-5]\d,\d{3}"
@@ -181,7 +182,7 @@ def _timing_errors(cues: list[Cue]) -> list[str]:
     for cue in cues:
         if cue.end <= cue.start:
             errors.append(f"subtitle #{cue.index} ends before it starts")
-    for earlier, later in zip(cues, cues[1:]):
+    for earlier, later in zip(cues, cues[1:], strict=False):
         if later.start < earlier.start:
             errors.append(f"subtitle #{later.index} starts before #{earlier.index}")
     return errors
@@ -284,7 +285,7 @@ def _find_drifted(source: list[Cue], cues: list[Cue]) -> list[int]:
     if len(source) == len(cues):
         return [
             translated.index
-            for original, translated in zip(source, cues)
+            for original, translated in zip(source, cues, strict=True)
             if _has_drifted(original, translated)
         ]
 
@@ -341,7 +342,7 @@ def _warnings(cues: list[Cue], config: Config) -> list[str]:
 
     gaps = [
         later.index
-        for earlier, later in zip(cues, cues[1:])
+        for earlier, later in zip(cues, cues[1:], strict=False)
         if (later.start - earlier.end) * 1000 > config.inter_item_gap_threshold
     ]
     if gaps:

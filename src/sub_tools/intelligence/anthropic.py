@@ -105,7 +105,7 @@ async def generate(
             )
             _record_usage(response)
             return "".join(
-                block.text
+                getattr(block, "text", "")
                 for block in response.content
                 if getattr(block, "type", None) == "text"
             )

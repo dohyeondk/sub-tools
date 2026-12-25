@@ -7,10 +7,12 @@ explicitly in config, with model-name inference retained for compatibility.
 """
 
 import asyncio
+import contextlib
 import os
 import tempfile
+from collections.abc import Callable
+from pathlib import Path
 from types import ModuleType
-from typing import Callable, Optional
 
 from rich.progress import Progress
 
@@ -121,8 +123,7 @@ async def _translate() -> None:
     source_language_code = config.source_language
     source_file = output_path(f"{source_language_code}.srt")
 
-    with open(source_file, "r", encoding="utf-8") as f:
-        srt_content = f.read()
+    srt_content = await asyncio.to_thread(Path(source_file).read_text, encoding="utf-8")
 
     target_language_codes = [
         language
@@ -150,7 +151,7 @@ async def _translate() -> None:
         audio_path = resolve_audio_path()
         duration = (
             await asyncio.to_thread(audio_duration, audio_path)
-            if with_audio or os.path.exists(audio_path)
+            if with_audio or await asyncio.to_thread(os.path.exists, audio_path)
             else None
         )
 
@@ -248,8 +249,8 @@ async def _translate_language(
 async def _generate_subtitles(
     output_file: str,
     system_instruction: str,
-    text: Optional[str] = None,
-    reference: Optional[str] = None,
+    text: str | None = None,
+    reference: str | None = None,
     with_audio: bool = True,
     thinking_level: str | None = None,
     duration: float | None = None,
@@ -274,10 +275,11 @@ async def _generate_subtitles(
         )
 
         if config.debug:
-            with open(
-                f"{output_file}.attempt{attempt + 1}.raw", "w", encoding="utf-8"
-            ) as f:
-                f.write(content or "")
+            await asyncio.to_thread(
+                Path(f"{output_file}.attempt{attempt + 1}.raw").write_text,
+                content or "",
+                encoding="utf-8",
+            )
 
         if not content or "-->" not in content:
             last_errors = ["response contained no subtitles"]
@@ -331,10 +333,8 @@ def _write_atomic(output_file: str, content: str) -> None:
         tmp_path = None
     finally:
         if tmp_path is not None:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
-            except OSError:
-                pass
 
 
 def _report_attempt(

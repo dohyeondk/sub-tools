@@ -5,7 +5,6 @@ from importlib.metadata import version
 from ..config import SUPPORTED_PROVIDERS, apply_namespace, config
 from .env_default import EnvDefault
 
-
 VALID_TASKS = ("video", "audio", "signature", "transcribe", "translate", "dub")
 
 

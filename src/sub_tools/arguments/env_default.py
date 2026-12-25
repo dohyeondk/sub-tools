@@ -18,7 +18,7 @@ class EnvDefault(argparse.Action):
                 self.env_var_empty = True
         if required and default:
             required = False
-        super(EnvDefault, self).__init__(default=default, required=required, **kwargs)
+        super().__init__(default=default, required=required, **kwargs)
 
     def __call__(self, parser, namespace, values, option_string=None):
         setattr(namespace, self.dest, values)

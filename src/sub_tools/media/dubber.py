@@ -18,19 +18,20 @@ The timing rules are deliberately simple:
 """
 
 import asyncio
+import contextlib
 import io
 import os
 import re
 import subprocess
 import tempfile
 import wave
+from pathlib import Path
 
 from rich.progress import Progress
 
 from ..config import config
 from ..intelligence.pipeline import get_provider
 from ..intelligence.retry import backoff
-from .converter import audio_duration
 from ..subtitles.validator import (
     Cue,
     SubtitleValidationError,
@@ -40,6 +41,7 @@ from ..subtitles.validator import (
 from ..system.console import info, warning
 from ..system.file import output_path, resolve_audio_path, should_skip
 from ..system.language import get_language_name
+from .converter import audio_duration
 
 SAMPLE_RATE = 24_000
 SAMPLE_WIDTH = 2  # 16-bit PCM
@@ -92,8 +94,7 @@ async def _dub(languages: list[str]) -> None:
 
     for language in languages:
         srt_path = output_path(f"{language}.srt")
-        with open(srt_path, "r", encoding="utf-8") as f:
-            content = f.read()
+        content = await asyncio.to_thread(Path(srt_path).read_text, encoding="utf-8")
 
         errors, _ = find_problems(content, duration=None)
         if errors:
@@ -136,7 +137,7 @@ async def _dub_language(
     with tempfile.TemporaryDirectory() as tmpdir:
         segments = [
             _fit_segment(wav, slot, tmpdir, index)
-            for index, (wav, slot) in enumerate(zip(wavs, slots))
+            for index, (wav, slot) in enumerate(zip(wavs, slots, strict=True))
         ]
         durations = [
             len(frames) / (SAMPLE_RATE * SAMPLE_WIDTH * CHANNELS) for frames in segments
@@ -148,7 +149,7 @@ async def _dub_language(
             out.setnchannels(CHANNELS)
             out.setsampwidth(SAMPLE_WIDTH)
             out.setframerate(SAMPLE_RATE)
-            for gap, frames in zip(gaps, segments):
+            for gap, frames in zip(gaps, segments, strict=True):
                 _write_silence(out, gap)
                 out.writeframesraw(frames)
             _write_silence(out, final_pad)
@@ -231,7 +232,7 @@ def plan_gaps(
     """
     gaps: list[float] = []
     cursor = 0.0
-    for start, duration in zip(starts, durations):
+    for start, duration in zip(starts, durations, strict=True):
         gap = max(0.0, start - cursor)
         gaps.append(gap)
         cursor += gap + duration
@@ -326,9 +327,13 @@ def _run_ffmpeg_to_frames(input_args: list[str], tmpdir: str, index: int) -> byt
         subprocess.run(cmd, check=True, capture_output=True)
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
         stderr = (
-            e.stderr.decode(errors="replace") if getattr(e, "stderr", None) else str(e)
+            e.stderr.decode(errors="replace")
+            if isinstance(e, subprocess.CalledProcessError) and e.stderr
+            else str(e)
         )
-        raise RuntimeError(f"ffmpeg failed while preparing a dub segment: {stderr}")
+        raise RuntimeError(
+            f"ffmpeg failed while preparing a dub segment: {stderr}"
+        ) from e
     with wave.open(output, "rb") as wav:
         return wav.readframes(wav.getnframes())
 
@@ -367,12 +372,12 @@ def _encode_mp3(wav_path: str, mp3_path: str) -> None:
         tmp_path = None
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
         stderr = (
-            e.stderr.decode(errors="replace") if getattr(e, "stderr", None) else str(e)
+            e.stderr.decode(errors="replace")
+            if isinstance(e, subprocess.CalledProcessError) and e.stderr
+            else str(e)
         )
-        raise RuntimeError(f"Failed to encode {mp3_path}: {stderr}")
+        raise RuntimeError(f"Failed to encode {mp3_path}: {stderr}") from e
     finally:
         if tmp_path is not None:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
-            except OSError:
-                pass
