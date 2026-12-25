@@ -7,16 +7,21 @@ directly; dedicated speech-to-text models are also supported when their response
 includes timestamped segments.
 """
 
+import asyncio
+import atexit
 import base64
 import os
 import subprocess
 import tempfile
 from typing import Any
 
-from openrouter import OpenRouter
+import httpx
+from openrouter import OpenRouter, errors
+from openrouter.utils.retries import BackoffStrategy, RetryConfig
 
 from ..config import config
 from ..system.console import info
+from .retry import backoff
 
 DEFAULT_AUDIO_MODEL = "google/gemini-2.5-flash"
 DEFAULT_TTS_MODEL = "openai/gpt-4o-mini-tts"
@@ -27,7 +32,6 @@ DEFAULT_TTS_VOICE = "alloy"
 AUDIO_MODEL_HINTS = (
     "audio",
     "gemini",
-    "gpt-4o",
     "omni",
     "qwen2-audio",
     "qwen3-omni",
@@ -50,9 +54,49 @@ MAX_FILE_BYTES = 15 * 1024 * 1024
 COMPRESS_BITRATE = "32k"
 COMPRESS_SAMPLE_RATE = 16_000
 
+_RETRYABLE_ERRORS = (
+    httpx.NetworkError,
+    httpx.TimeoutException,
+    errors.NoResponseError,
+    errors.TooManyRequestsResponseError,
+    errors.RequestTimeoutResponseError,
+    errors.InternalServerResponseError,
+    errors.BadGatewayResponseError,
+    errors.ServiceUnavailableResponseError,
+    errors.EdgeNetworkTimeoutResponseError,
+    errors.ProviderOverloadedResponseError,
+)
+
 usage: dict[str, dict] = {}
 _send_files: dict[str, tuple[str, str]] = {}
 _audio_cache: dict[str, tuple[str, str]] = {}
+_temp_files: set[str] = set()
+
+
+def _remove_temp_file(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    _temp_files.discard(path)
+
+
+def cleanup_temp_files() -> None:
+    """Remove tracked temporary audio files and clear cache entries referencing them."""
+    removed = set(_temp_files)
+    for path in list(removed):
+        _remove_temp_file(path)
+    if not removed:
+        return
+    stale_keys = [
+        key for key, (send_path, _) in _send_files.items() if send_path in removed
+    ]
+    for key in stale_keys:
+        _send_files.pop(key, None)
+        _audio_cache.pop(key, None)
+
+
+atexit.register(cleanup_temp_files)
 
 
 def accepts_audio() -> bool:
@@ -99,7 +143,7 @@ async def generate(
     with_audio: bool = True,
     thinking_level: str | None = None,
 ) -> str | None:
-    """Ask one OpenRouter model for subtitles using the SDK retry policy."""
+    """Ask one OpenRouter model for subtitles, retrying only transient failures."""
     model = generation_model(with_audio)
     if with_audio and model != config.model:
         info(f"{config.model} cannot hear audio; listening with {model}")
@@ -121,39 +165,64 @@ async def generate(
     else:
         content = text or ""
 
+    attempts = max(1, config.retry)
     async with _client() as client:
-        response = await client.chat.send_async(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": content},
-            ],
-            stream=False,
-        )
-    _record_usage(model, response.usage)
-    return _message_text(response.choices[0].message)
+        for attempt in range(attempts):
+            try:
+                response = await client.chat.send_async(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_instruction},
+                        {"role": "user", "content": content},
+                    ],
+                    stream=False,
+                )
+                _record_usage(model, response.usage)
+                choices = getattr(response, "choices", None)
+                if not choices:
+                    return None
+                return _message_text(choices[0].message)
+            except _RETRYABLE_ERRORS:
+                if attempt < attempts - 1:
+                    await asyncio.sleep(backoff(attempt))
+                    continue
+                raise
+
+    return None
 
 
 async def _transcribe_via_api(model: str) -> str | None:
     """Use OpenRouter's SDK STT endpoint and preserve returned segments."""
     send_path, _ = _send_file()
+    attempts = max(1, config.retry)
     async with _client() as client:
-        with open(send_path, "rb") as audio:
-            result = await client.stt.create_transcription_multipart_async(
-                file={"file_name": os.path.basename(send_path), "content": audio},
-                model=model,
-                language=config.source_language,
-                response_format="verbose_json",
-                timestamp_granularities=["segment"],
-            )
+        for attempt in range(attempts):
+            try:
+                with open(send_path, "rb") as audio:
+                    result = await client.stt.create_transcription_multipart_async(
+                        file={
+                            "file_name": os.path.basename(send_path),
+                            "content": audio,
+                        },
+                        model=model,
+                        language=config.source_language,
+                        response_format="verbose_json",
+                        timestamp_granularities=["segment"],
+                    )
+                _record_transcription_usage(model, result.usage)
+                if result.segments:
+                    return _segments_to_srt(result.segments)
+                # Non-OpenAI-compatible STT providers may return text only. Returning it
+                # lets the shared validation loop explain that timestamped SRT is required
+                # instead of silently inventing timings.
+                return result.text
+            except _RETRYABLE_ERRORS:
+                if attempt < attempts - 1:
+                    await asyncio.sleep(backoff(attempt))
+                    continue
+                raise
 
-    _record_transcription_usage(model, result.usage)
-    if result.segments:
-        return _segments_to_srt(result.segments)
-    # Non-OpenAI-compatible STT providers may return text only. Returning it
-    # lets the shared validation loop explain that timestamped SRT is required
-    # instead of silently inventing timings.
-    return result.text
+    return None
 
 
 async def speak(text: str, language: str) -> bytes:
@@ -180,6 +249,7 @@ def _client() -> OpenRouter:
         api_key=config.api_key,
         http_referer="https://github.com/dohyeondk/sub-tools",
         x_open_router_title="sub-tools",
+        retry_config=RetryConfig("none", BackoffStrategy(0, 0, 1.0, 0), False),
     )
 
 
@@ -199,6 +269,7 @@ def _send_file() -> tuple[str, str]:
             send_path = _compress(path)
             extension = "mp3"
             if os.path.getsize(send_path) > MAX_FILE_BYTES:
+                _remove_temp_file(send_path)
                 raise RuntimeError(
                     f"{path} is still too large for OpenRouter audio input after "
                     f"re-encoding at {COMPRESS_BITRATE}bit/s"
@@ -214,6 +285,7 @@ def _extension(path: str) -> str:
 def _compress(path: str) -> str:
     fd, compressed = tempfile.mkstemp(suffix=".mp3")
     os.close(fd)
+    _temp_files.add(compressed)
     cmd = [
         "ffmpeg",
         "-y",
@@ -230,7 +302,12 @@ def _compress(path: str) -> str:
     try:
         subprocess.run(cmd, check=True, capture_output=True)
     except (subprocess.CalledProcessError, FileNotFoundError) as error:
-        stderr = error.stderr.decode() if getattr(error, "stderr", None) else str(error)
+        _remove_temp_file(compressed)
+        stderr = (
+            error.stderr.decode(errors="replace")
+            if getattr(error, "stderr", None)
+            else str(error)
+        )
         raise RuntimeError(
             f"Failed to compress {path} for OpenRouter audio input: {stderr}"
         )
