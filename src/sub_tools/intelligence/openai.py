@@ -13,10 +13,6 @@ bitrate; that keeps roughly an hour of audio within one call.
 
 import asyncio
 import atexit
-import base64
-import os
-import subprocess
-import tempfile
 from typing import Optional
 
 import openai
@@ -25,7 +21,9 @@ from openai import AsyncOpenAI
 from ..config import config
 from ..system.console import info
 from ..system.file import resolve_audio_path
+from . import audio_input
 from .retry import backoff
+from .usage import usage_bucket
 
 DEFAULT_AUDIO_MODEL = "whisper-1"
 DEFAULT_TTS_MODEL = "gpt-4o-mini-tts"
@@ -46,12 +44,12 @@ TRANSCRIPTION_API_PREFIXES = ("whisper", "gpt-4o-transcribe", "gpt-4o-mini-trans
 
 # The API caps inlined audio at 20 MB. Base64 grows data by a third, so the
 # file itself must stay under this for the request to fit.
-MAX_FILE_BYTES = 15 * 1024 * 1024
+MAX_FILE_BYTES = audio_input.MAX_FILE_BYTES
 
 # Mono speech at this rate stays intelligible to the model and fits about an
 # hour of audio under the cap (32 kbit/s ≈ 14.4 MB/hour).
-COMPRESS_BITRATE = "32k"
-COMPRESS_SAMPLE_RATE = 16_000
+COMPRESS_BITRATE = audio_input.COMPRESS_BITRATE
+COMPRESS_SAMPLE_RATE = audio_input.COMPRESS_SAMPLE_RATE
 
 # Token and character counts per model, for cost accounting. TTS is billed by
 # input character, not by returned audio.
@@ -141,24 +139,14 @@ def _remove_temp_file(path: str) -> None:
     """
     Delete a temporary audio file if it still exists and stop tracking it.
     """
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-    _temp_files.discard(path)
+    audio_input.remove_temp_file(path, _temp_files)
 
 
 def cleanup_temp_files() -> None:
     """
     Remove tracked temporary files and clear cache entries referencing them.
     """
-    removed = set(_temp_files)
-    for path in list(removed):
-        _remove_temp_file(path)
-    for key, (send_path, _) in list(_send_files.items()):
-        if send_path in removed:
-            _send_files.pop(key, None)
-            _audio_cache.pop(key, None)
+    audio_input.cleanup_temp_files(_temp_files, _send_files, _audio_cache)
 
 
 atexit.register(cleanup_temp_files)
@@ -171,37 +159,33 @@ def _send_file() -> tuple[str, str]:
     Files too large to send are re-encoded for speech first; only a file that
     stays oversized after that is refused.
     """
-    path = resolve_audio_path()
-    if path not in _send_files:
-        send_path, extension = path, _extension(path)
-        if os.path.getsize(path) > MAX_FILE_BYTES:
-            send_path, extension = _compress(path), "mp3"
-            if os.path.getsize(send_path) > MAX_FILE_BYTES:
-                _remove_temp_file(send_path)
-                raise RuntimeError(
-                    f"{path} is still too large for OpenAI audio input after "
-                    f"re-encoding at {COMPRESS_BITRATE}bit/s; the cap allows about "
-                    f"an hour of speech. Use a Gemini model for this file."
-                )
-        _send_files[path] = (send_path, extension)
-    return _send_files[path]
+    return audio_input.resolve_send_file(
+        resolve_audio_path(),
+        provider_name="OpenAI",
+        send_files=_send_files,
+        temp_files=_temp_files,
+        max_file_bytes=MAX_FILE_BYTES,
+        compress_fn=_compress,
+        oversized_hint=(
+            "; the cap allows about an hour of speech. "
+            "Use a Gemini model for this file."
+        ),
+    )
 
 
 def prepare_audio() -> tuple[str, str]:
     """
     Read and base64-encode the configured audio file once, returning (data, format).
     """
-    path = resolve_audio_path()
-    if path not in _audio_cache:
-        send_path, extension = _send_file()
-        with open(send_path, "rb") as f:
-            data = base64.b64encode(f.read()).decode("ascii")
-        _audio_cache[path] = (data, extension)
-    return _audio_cache[path]
+    return audio_input.encode_audio(
+        resolve_audio_path(),
+        audio_cache=_audio_cache,
+        send_file_fn=_send_file,
+    )
 
 
 def _extension(path: str) -> str:
-    return os.path.splitext(path)[1].lstrip(".").lower() or "mp3"
+    return audio_input.extension(path)
 
 
 def _whisper_language(language: Optional[str]) -> Optional[str]:
@@ -218,42 +202,11 @@ def _compress(path: str) -> str:
     """
     Re-encode the audio as mono low-bitrate MP3 so it fits in one request.
     """
-    fd, compressed = tempfile.mkstemp(suffix=".mp3")
-    os.close(fd)
-    _temp_files.add(compressed)
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
+    return audio_input.compress(
         path,
-        "-ac",
-        "1",
-        "-ar",
-        str(COMPRESS_SAMPLE_RATE),
-        "-b:a",
-        COMPRESS_BITRATE,
-        compressed,
-    ]
-    try:
-        subprocess.run(cmd, check=True, capture_output=True)
-    except (subprocess.CalledProcessError, FileNotFoundError) as e:
-        _remove_temp_file(compressed)
-        stderr = (
-            e.stderr.decode(errors="replace") if getattr(e, "stderr", None) else str(e)
-        )
-        raise RuntimeError(
-            f"Failed to compress {path} for OpenAI audio input: {stderr}"
-        ) from e
-    except BaseException:
-        _remove_temp_file(compressed)
-        raise
-
-    info(
-        f"Compressed {path} for OpenAI audio input: "
-        f"{os.path.getsize(path) / 1024 / 1024:.1f} MB → "
-        f"{os.path.getsize(compressed) / 1024 / 1024:.1f} MB"
+        provider_name="OpenAI",
+        temp_files=_temp_files,
     )
-    return compressed
 
 
 async def generate(
@@ -340,7 +293,7 @@ async def _transcribe_via_api(model: str) -> Optional[str]:
                     response_format="srt",
                     language=language,
                 )
-            bucket = _bucket(model)
+            bucket = usage_bucket(usage, model, transcribe_seconds=0)
             bucket["requests"] += 1
             bucket["transcribe_seconds"] += audio_duration(resolve_audio_path()) or 0
             return result if isinstance(result, str) else getattr(result, "text", None)
@@ -379,30 +332,16 @@ async def speak(text: str, language: str) -> bytes:
     response = await client.audio.speech.create(**kwargs)
     data = response.read()
 
-    bucket = _bucket(model)
+    bucket = usage_bucket(usage, model, transcribe_seconds=0)
     bucket["requests"] += 1
     bucket["tts_characters"] += len(text)
     return data
 
 
-def _bucket(model: str) -> dict:
-    return usage.setdefault(
-        model,
-        {
-            "requests": 0,
-            "input_tokens": 0,
-            "audio_input_tokens": 0,
-            "output_tokens": 0,
-            "tts_characters": 0,
-            "transcribe_seconds": 0,
-        },
-    )
-
-
 def _record_usage(model: str, response_usage) -> None:
     if not response_usage:
         return
-    bucket = _bucket(model)
+    bucket = usage_bucket(usage, model, transcribe_seconds=0)
     bucket["requests"] += 1
     bucket["input_tokens"] += response_usage.prompt_tokens or 0
     bucket["output_tokens"] += response_usage.completion_tokens or 0

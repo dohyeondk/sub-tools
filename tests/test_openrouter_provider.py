@@ -8,7 +8,7 @@ import pytest
 from openrouter import errors
 
 from sub_tools.config import config
-from sub_tools.intelligence import openrouter
+from sub_tools.intelligence import audio_input, openrouter
 
 
 @pytest.fixture(autouse=True)
@@ -54,8 +54,8 @@ def test_compress_deletes_temp_file_and_decodes_stderr_on_failure(
             1, args[0], stderr=b"bad ffmpeg bytes \xff\xfe"
         )
 
-    monkeypatch.setattr(openrouter.tempfile, "mkstemp", tracking_mkstemp)
-    monkeypatch.setattr(openrouter.subprocess, "run", failing_run)
+    monkeypatch.setattr(audio_input.tempfile, "mkstemp", tracking_mkstemp)
+    monkeypatch.setattr(audio_input.subprocess, "run", failing_run)
 
     with pytest.raises(RuntimeError, match="bad ffmpeg bytes") as exc_info:
         openrouter._compress(str(tmp_path / "source.mp3"))

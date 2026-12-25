@@ -9,11 +9,8 @@ includes timestamped segments.
 
 import asyncio
 import atexit
-import base64
 import os
 import re
-import subprocess
-import tempfile
 from typing import Any
 
 import httpx
@@ -21,9 +18,12 @@ from openrouter import OpenRouter, errors
 from openrouter.utils.retries import BackoffStrategy, RetryConfig
 
 from ..config import config
+from ..subtitles.repair import format_timestamp
 from ..system.console import info
 from ..system.file import resolve_audio_path
+from . import audio_input
 from .retry import backoff
+from .usage import usage_bucket
 
 DEFAULT_AUDIO_MODEL = "google/gemini-2.5-flash"
 DEFAULT_TTS_MODEL = "openai/gpt-4o-mini-tts"
@@ -52,9 +52,9 @@ TRANSCRIPTION_MODEL_HINTS = (
 
 # Keep requests reasonably sized for providers behind OpenRouter. Audio input
 # is base64-encoded, so a 15 MB source remains a safe size for most contexts.
-MAX_FILE_BYTES = 15 * 1024 * 1024
-COMPRESS_BITRATE = "32k"
-COMPRESS_SAMPLE_RATE = 16_000
+MAX_FILE_BYTES = audio_input.MAX_FILE_BYTES
+COMPRESS_BITRATE = audio_input.COMPRESS_BITRATE
+COMPRESS_SAMPLE_RATE = audio_input.COMPRESS_SAMPLE_RATE
 
 _RETRYABLE_ERRORS = (
     httpx.NetworkError,
@@ -79,26 +79,12 @@ _mp3_fallback_models: set[str] = set()
 
 
 def _remove_temp_file(path: str) -> None:
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-    _temp_files.discard(path)
+    audio_input.remove_temp_file(path, _temp_files)
 
 
 def cleanup_temp_files() -> None:
     """Remove tracked temporary audio files and clear cache entries referencing them."""
-    removed = set(_temp_files)
-    for path in list(removed):
-        _remove_temp_file(path)
-    if not removed:
-        return
-    stale_keys = [
-        key for key, (send_path, _) in _send_files.items() if send_path in removed
-    ]
-    for key in stale_keys:
-        _send_files.pop(key, None)
-        _audio_cache.pop(key, None)
+    audio_input.cleanup_temp_files(_temp_files, _send_files, _audio_cache)
 
 
 atexit.register(cleanup_temp_files)
@@ -133,13 +119,11 @@ def generation_model(with_audio: bool) -> str:
 
 def prepare_audio() -> tuple[str, str]:
     """Read and base64-encode the configured audio file once."""
-    path = resolve_audio_path()
-    if path not in _audio_cache:
-        send_path, extension = _send_file()
-        with open(send_path, "rb") as audio:
-            data = base64.b64encode(audio.read()).decode("ascii")
-        _audio_cache[path] = (data, extension)
-    return _audio_cache[path]
+    return audio_input.encode_audio(
+        resolve_audio_path(),
+        audio_cache=_audio_cache,
+        send_file_fn=_send_file,
+    )
 
 
 async def generate(
@@ -261,7 +245,7 @@ async def speak(text: str, language: str) -> bytes:
         await response.aread()
         data = response.content
 
-    bucket = _bucket(model)
+    bucket = usage_bucket(usage, model, transcribe_seconds=0)
     bucket["requests"] += 1
     bucket["tts_characters"] += len(text)
     return data
@@ -299,56 +283,26 @@ def _has_hint(model: str, hints: tuple[str, ...]) -> bool:
 
 
 def _send_file() -> tuple[str, str]:
-    path = resolve_audio_path()
-    if path not in _send_files:
-        send_path, extension = path, _extension(path)
-        if os.path.getsize(path) > MAX_FILE_BYTES:
-            send_path = _compress(path)
-            extension = "mp3"
-            if os.path.getsize(send_path) > MAX_FILE_BYTES:
-                _remove_temp_file(send_path)
-                raise RuntimeError(
-                    f"{path} is still too large for OpenRouter audio input after "
-                    f"re-encoding at {COMPRESS_BITRATE}bit/s"
-                )
-        _send_files[path] = (send_path, extension)
-    return _send_files[path]
+    return audio_input.resolve_send_file(
+        resolve_audio_path(),
+        provider_name="OpenRouter",
+        send_files=_send_files,
+        temp_files=_temp_files,
+        max_file_bytes=MAX_FILE_BYTES,
+        compress_fn=_compress,
+    )
 
 
 def _extension(path: str) -> str:
-    return os.path.splitext(path)[1].lstrip(".").lower() or "mp3"
+    return audio_input.extension(path)
 
 
 def _compress(path: str) -> str:
-    fd, compressed = tempfile.mkstemp(suffix=".mp3")
-    os.close(fd)
-    _temp_files.add(compressed)
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
+    return audio_input.compress(
         path,
-        "-ac",
-        "1",
-        "-ar",
-        str(COMPRESS_SAMPLE_RATE),
-        "-b:a",
-        COMPRESS_BITRATE,
-        compressed,
-    ]
-    try:
-        subprocess.run(cmd, check=True, capture_output=True)
-    except (subprocess.CalledProcessError, FileNotFoundError) as error:
-        _remove_temp_file(compressed)
-        stderr = (
-            error.stderr.decode(errors="replace")
-            if getattr(error, "stderr", None)
-            else str(error)
-        )
-        raise RuntimeError(
-            f"Failed to compress {path} for OpenRouter audio input: {stderr}"
-        )
-    return compressed
+        provider_name="OpenRouter",
+        temp_files=_temp_files,
+    )
 
 
 def _message_text(message) -> str | None:
@@ -373,8 +327,8 @@ def _segments_to_srt(segments: list[Any]) -> str:
     for segment in segments:
         start_seconds = float(_field(segment, "start", 0))
         end_seconds = float(_field(segment, "end", start_seconds))
-        start = _timestamp(start_seconds)
-        end = _timestamp(end_seconds)
+        start = format_timestamp(start_seconds)
+        end = format_timestamp(end_seconds)
         text = str(_field(segment, "text", "")).strip()
         if text:
             cues.append(f"{len(cues) + 1}\n{start} --> {end}\n{text}\n")
@@ -387,32 +341,10 @@ def _field(value: Any, name: str, default: Any = None) -> Any:
     return getattr(value, name, default)
 
 
-def _timestamp(seconds: float) -> str:
-    milliseconds = max(0, round(seconds * 1000))
-    hours, remainder = divmod(milliseconds, 3_600_000)
-    minutes, remainder = divmod(remainder, 60_000)
-    seconds, milliseconds = divmod(remainder, 1000)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{milliseconds:03d}"
-
-
-def _bucket(model: str) -> dict:
-    return usage.setdefault(
-        model,
-        {
-            "requests": 0,
-            "input_tokens": 0,
-            "audio_input_tokens": 0,
-            "output_tokens": 0,
-            "tts_characters": 0,
-            "transcribe_seconds": 0,
-        },
-    )
-
-
 def _record_usage(model: str, response_usage) -> None:
     if not response_usage:
         return
-    bucket = _bucket(model)
+    bucket = usage_bucket(usage, model, transcribe_seconds=0)
     bucket["requests"] += 1
     bucket["input_tokens"] += (
         getattr(response_usage, "prompt_tokens", 0)
@@ -430,7 +362,7 @@ def _record_usage(model: str, response_usage) -> None:
 
 
 def _record_transcription_usage(model: str, response_usage: Any) -> None:
-    bucket = _bucket(model)
+    bucket = usage_bucket(usage, model, transcribe_seconds=0)
     bucket["requests"] += 1
     if response_usage:
         bucket["input_tokens"] += _field(response_usage, "input_tokens", 0) or 0
