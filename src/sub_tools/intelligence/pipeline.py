@@ -15,7 +15,7 @@ from typing import Callable, Optional
 from rich.progress import Progress
 
 from sub_tools.system.console import info, warning
-from sub_tools.system.file import should_skip
+from sub_tools.system.file import output_path, resolve_audio_path, should_skip
 from sub_tools.system.language import get_language_name
 
 from ..config import config
@@ -98,10 +98,11 @@ async def _transcribe() -> None:
     Reply with the SRT text now.
     """
 
+    audio_path = resolve_audio_path()
     await asyncio.to_thread(provider.prepare_audio)
-    duration = await asyncio.to_thread(audio_duration, config.audio_file)
+    duration = await asyncio.to_thread(audio_duration, audio_path)
     await _generate_subtitles(
-        output_file=f"{language_code}.srt",
+        output_file=output_path(f"{language_code}.srt"),
         system_instruction=system_instruction,
         text=f"Transcribe this {language} audio into an SRT subtitle file.",
         thinking_level=config.transcription_thinking_level,
@@ -118,7 +119,7 @@ def translate() -> None:
 
 async def _translate() -> None:
     source_language_code = config.source_language
-    source_file = f"{source_language_code}.srt"
+    source_file = output_path(f"{source_language_code}.srt")
 
     with open(source_file, "r", encoding="utf-8") as f:
         srt_content = f.read()
@@ -146,9 +147,10 @@ async def _translate() -> None:
         if with_audio:
             await asyncio.to_thread(provider.prepare_audio)
 
+        audio_path = resolve_audio_path()
         duration = (
-            await asyncio.to_thread(audio_duration, config.audio_file)
-            if with_audio or os.path.exists(config.audio_file)
+            await asyncio.to_thread(audio_duration, audio_path)
+            if with_audio or os.path.exists(audio_path)
             else None
         )
 
@@ -232,7 +234,7 @@ async def _translate_language(
     """
 
     await _generate_subtitles(
-        output_file=f"{target_language_code}.srt",
+        output_file=output_path(f"{target_language_code}.srt"),
         system_instruction=system_instruction,
         text=f"{source_language} SRT to translate:\n\n{srt_content}",
         reference=srt_content,

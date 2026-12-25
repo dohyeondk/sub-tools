@@ -28,7 +28,7 @@ def _make_provider(
 
 
 def _configure(monkeypatch, tmp_path, *, languages=None, retry=2, audio_file=None):
-    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "output_directory", str(tmp_path))
     monkeypatch.setattr(config, "source_language", "en")
     monkeypatch.setattr(config, "languages", languages or ["es"])
     monkeypatch.setattr(config, "retry", retry)
@@ -338,3 +338,39 @@ async def test_translate_cancels_sibling_tasks_on_failure(monkeypatch, tmp_path)
     assert not (tmp_path / "es.srt").exists()
     assert not (tmp_path / "fr.srt").exists()
     assert not (tmp_path / "de.srt").exists()
+
+
+@pytest.mark.asyncio
+async def test_transcribe_resolves_relative_audio_from_cwd_with_separate_output_dir(
+    monkeypatch, tmp_path
+):
+    cwd_dir = tmp_path / "cwd"
+    out_dir = tmp_path / "out"
+    cwd_dir.mkdir()
+    out_dir.mkdir()
+    (cwd_dir / "audio.mp3").write_bytes(b"fake")
+
+    monkeypatch.chdir(cwd_dir)
+    _configure(monkeypatch, out_dir, audio_file="audio.mp3")
+
+    seen_duration_paths: list[str] = []
+
+    def fake_duration(path):
+        seen_duration_paths.append(path)
+        return 2.0
+
+    async def fake_generate(**_kwargs):
+        return SAMPLE_SRT
+
+    monkeypatch.setattr(
+        pipeline,
+        "get_provider",
+        lambda: _make_provider(generate=fake_generate),
+    )
+    monkeypatch.setattr(pipeline, "audio_duration", fake_duration)
+
+    await pipeline._transcribe()
+
+    assert seen_duration_paths == ["audio.mp3"]
+    assert (out_dir / "en.srt").read_text(encoding="utf-8") == SAMPLE_SRT
+    assert not (cwd_dir / "en.srt").exists()

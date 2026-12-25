@@ -215,6 +215,35 @@ class TestVideoToAudio:
         assert not audio_file.exists()
         assert list(tmp_path.iterdir()) == []
 
+    def test_relative_paths_use_output_directory_with_cwd_video_fallback(
+        self, tmp_path, monkeypatch
+    ):
+        cwd_dir = tmp_path / "cwd"
+        out_dir = tmp_path / "out"
+        cwd_dir.mkdir()
+        out_dir.mkdir()
+        cwd_video = cwd_dir / "video.mp4"
+        cwd_video.write_bytes(b"video")
+
+        seen_cmd: list[str] = []
+
+        def fake_run(cmd, check, capture_output):
+            seen_cmd.extend(cmd)
+            Path(cmd[-1]).write_bytes(b"audio")
+
+        monkeypatch.chdir(cwd_dir)
+        monkeypatch.setattr(config, "output_directory", str(out_dir))
+        monkeypatch.setattr(config, "video_file", "video.mp4")
+        monkeypatch.setattr(config, "audio_file", "audio.mp3")
+        monkeypatch.setattr(config, "overwrite", True)
+        monkeypatch.setattr(converter.subprocess, "run", fake_run)
+
+        video_to_audio()
+
+        assert seen_cmd[seen_cmd.index("-i") + 1] == "video.mp4"
+        assert (out_dir / "audio.mp3").read_bytes() == b"audio"
+        assert not (cwd_dir / "audio.mp3").exists()
+
 
 class TestAudioDuration:
     """Unit tests for audio_duration."""

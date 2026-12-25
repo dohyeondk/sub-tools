@@ -38,7 +38,7 @@ from ..subtitles.validator import (
     parse_strict,
 )
 from ..system.console import info, warning
-from ..system.file import should_skip
+from ..system.file import output_path, resolve_audio_path, should_skip
 from ..system.language import get_language_name
 
 SAMPLE_RATE = 24_000
@@ -78,30 +78,32 @@ def dub() -> None:
         return
 
     for language in languages:
-        if not os.path.exists(f"{language}.srt"):
+        srt_path = output_path(f"{language}.srt")
+        if not os.path.exists(srt_path):
             raise FileNotFoundError(
-                f"{language}.srt not found; run the transcribe/translate tasks first"
+                f"{srt_path} not found; run the transcribe/translate tasks first"
             )
 
     asyncio.run(_dub(languages))
 
 
 async def _dub(languages: list[str]) -> None:
-    total_duration = audio_duration(config.audio_file)
+    total_duration = audio_duration(resolve_audio_path())
 
     for language in languages:
-        with open(f"{language}.srt", "r", encoding="utf-8") as f:
+        srt_path = output_path(f"{language}.srt")
+        with open(srt_path, "r", encoding="utf-8") as f:
             content = f.read()
 
         errors, _ = find_problems(content, duration=None)
         if errors:
-            raise SubtitleValidationError(f"{language}.srt: {'; '.join(errors)}")
+            raise SubtitleValidationError(f"{srt_path}: {'; '.join(errors)}")
         cues, _ = parse_strict(content)
 
         spoken = [(cue, speakable_text(cue.text)) for cue in cues]
         spoken = [(cue, text) for cue, text in spoken if text]
         if not spoken:
-            warning(f"{language}.srt has no speakable text; skipping dub")
+            warning(f"{srt_path} has no speakable text; skipping dub")
             continue
 
         info(f"Dubbing {get_language_name(language)} ({len(spoken)} cues)...")
@@ -150,9 +152,10 @@ async def _dub_language(
                 _write_silence(out, gap)
                 out.writeframesraw(frames)
             _write_silence(out, final_pad)
-        _encode_mp3(wav_path, f"{language}.mp3")
+        mp3_path = output_path(f"{language}.mp3")
+        _encode_mp3(wav_path, mp3_path)
 
-    info(f"Wrote {language}.mp3")
+    info(f"Wrote {mp3_path}")
 
 
 def _is_retryable_tts_error(error: BaseException) -> bool:
