@@ -31,7 +31,12 @@ from ..config import config
 from ..intelligence.pipeline import get_provider
 from ..intelligence.retry import backoff
 from .converter import audio_duration
-from ..subtitles.validator import Cue, SubtitleValidationError, parse_strict
+from ..subtitles.validator import (
+    Cue,
+    SubtitleValidationError,
+    find_problems,
+    parse_strict,
+)
 from ..system.console import info, warning
 from ..system.file import should_skip
 from ..system.language import get_language_name
@@ -42,6 +47,21 @@ CHANNELS = 1
 
 MAX_TEMPO = 2.0  # Fastest acceptable speed-up for overlong speech
 CONCURRENT_REQUESTS = 4
+
+_TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_ERROR_NAMES = frozenset(
+    {
+        "RateLimitError",
+        "APIConnectionError",
+        "APITimeoutError",
+        "InternalServerError",
+        "ResourceExhausted",
+        "ServiceUnavailable",
+        "ServerError",
+    }
+)
+_SILENCE_CHUNK_BYTES = SAMPLE_RATE * SAMPLE_WIDTH * CHANNELS  # 1 second of PCM
+_SILENCE_CHUNK = b"\x00" * _SILENCE_CHUNK_BYTES
 
 BRACKETED = re.compile(r"\[[^\]]*\]|\([^)]*\)")
 
@@ -73,9 +93,10 @@ async def _dub(languages: list[str]) -> None:
         with open(f"{language}.srt", "r", encoding="utf-8") as f:
             content = f.read()
 
-        cues, errors = parse_strict(content)
+        errors, _ = find_problems(content, duration=None)
         if errors:
             raise SubtitleValidationError(f"{language}.srt: {'; '.join(errors)}")
+        cues, _ = parse_strict(content)
 
         spoken = [(cue, speakable_text(cue.text)) for cue in cues]
         spoken = [(cue, text) for cue, text in spoken if text]
@@ -120,34 +141,53 @@ async def _dub_language(
         ]
         gaps, final_pad = plan_gaps(starts, durations, total_duration)
 
-        track = io.BytesIO()
-        with wave.open(track, "wb") as out:
+        wav_path = os.path.join(tmpdir, "track.wav")
+        with wave.open(wav_path, "wb") as out:
             out.setnchannels(CHANNELS)
             out.setsampwidth(SAMPLE_WIDTH)
             out.setframerate(SAMPLE_RATE)
             for gap, frames in zip(gaps, segments):
-                out.writeframes(_silence(gap))
-                out.writeframes(frames)
-            out.writeframes(_silence(final_pad))
-
-        wav_path = os.path.join(tmpdir, "track.wav")
-        with open(wav_path, "wb") as f:
-            f.write(track.getvalue())
+                _write_silence(out, gap)
+                out.writeframesraw(frames)
+            _write_silence(out, final_pad)
         _encode_mp3(wav_path, f"{language}.mp3")
 
     info(f"Wrote {language}.mp3")
 
 
+def _is_retryable_tts_error(error: BaseException) -> bool:
+    """
+    Return True only for transient network, timeout, or server-side TTS errors.
+    """
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return True
+
+    for attr in ("status_code", "code"):
+        value = getattr(error, attr, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            if value in _TRANSIENT_STATUS_CODES:
+                return True
+            if 400 <= value < 500:
+                return False
+
+    return any(cls.__name__ in _TRANSIENT_ERROR_NAMES for cls in type(error).__mro__)
+
+
 async def _speak_with_retry(provider, text: str, language_name: str) -> bytes:
+    attempts = max(1, config.retry)
     last_error: Exception | None = None
-    for attempt in range(max(1, config.retry)):
+    for attempt in range(attempts):
         try:
             return await provider.speak(text, language_name)
         except Exception as e:
+            if not _is_retryable_tts_error(e):
+                raise
             last_error = e
-            if attempt < config.retry - 1:
+            if attempt < attempts - 1:
                 await asyncio.sleep(backoff(attempt))
-    raise RuntimeError(f"Text-to-speech failed for {text[:40]!r}: {last_error}")
+    raise RuntimeError(
+        f"Text-to-speech failed for {text[:40]!r}: {last_error}"
+    ) from last_error
 
 
 def speakable_text(text: str) -> str:
@@ -288,8 +328,16 @@ def _run_ffmpeg_to_frames(input_args: list[str], tmpdir: str, index: int) -> byt
         return wav.readframes(wav.getnframes())
 
 
-def _silence(seconds: float) -> bytes:
-    return b"\x00" * (int(round(seconds * SAMPLE_RATE)) * SAMPLE_WIDTH * CHANNELS)
+def _write_silence(out: wave.Wave_write, seconds: float) -> None:
+    """
+    Write silence in bounded chunks so long gaps do not allocate huge buffers.
+    """
+    remaining = int(round(seconds * SAMPLE_RATE)) * SAMPLE_WIDTH * CHANNELS
+    while remaining >= _SILENCE_CHUNK_BYTES:
+        out.writeframesraw(_SILENCE_CHUNK)
+        remaining -= _SILENCE_CHUNK_BYTES
+    if remaining > 0:
+        out.writeframesraw(b"\x00" * remaining)
 
 
 def _encode_mp3(wav_path: str, mp3_path: str) -> None:
