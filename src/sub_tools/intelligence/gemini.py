@@ -71,10 +71,6 @@ async def generate(
     if text:
         parts.append(types.Part.from_text(text=text))
 
-    tools = [
-        types.Tool(google_search=types.GoogleSearch()),
-    ]
-
     for attempt in range(config.retry):
         try:
             response = await client.aio.models.generate_content(
@@ -86,7 +82,6 @@ async def generate(
                         include_thoughts=True,
                         thinking_level=_thinking_level(thinking_level or "high"),
                     ),
-                    tools=tools,
                 ),
             )
             _record_usage(response)
