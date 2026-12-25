@@ -19,6 +19,49 @@ MAX_OUTPUT_TOKENS = 16_384
 
 usage: dict[str, dict] = {}
 
+_clients: dict[
+    tuple[str | None, int], tuple[asyncio.AbstractEventLoop, AsyncAnthropic]
+] = {}
+
+
+def _prune_closed_clients() -> None:
+    """Drop cached clients bound to event loops that have already closed."""
+    for key, (loop, _client) in list(_clients.items()):
+        if loop.is_closed():
+            _clients.pop(key, None)
+
+
+def _get_client() -> AsyncAnthropic:
+    """Return a reusable AsyncAnthropic client for the current event loop and API key."""
+    loop = asyncio.get_running_loop()
+    _prune_closed_clients()
+    key = (config.api_key, id(loop))
+    entry = _clients.get(key)
+    if entry is not None and entry[0] is loop:
+        return entry[1]
+    client = AsyncAnthropic(api_key=config.api_key)
+    _clients[key] = (loop, client)
+    return client
+
+
+async def close_clients() -> None:
+    """Close cached clients for the current event loop and prune closed loops."""
+    current_loop = asyncio.get_running_loop()
+    to_close: list[AsyncAnthropic] = []
+    for key, (loop, client) in list(_clients.items()):
+        if loop.is_closed():
+            _clients.pop(key, None)
+        elif loop is current_loop:
+            _clients.pop(key, None)
+            to_close.append(client)
+    for client in to_close:
+        await client.close()
+
+
+def reset_clients() -> None:
+    """Clear the cached client registry without closing underlying transports."""
+    _clients.clear()
+
 
 def accepts_audio() -> bool:
     """Anthropic's native Messages API is text/image input, not audio input."""
@@ -49,15 +92,16 @@ async def generate(
         )
 
     prompt = text or ""
-    for attempt in range(max(1, config.retry)):
+    retries = max(1, config.retry)
+    client = _get_client()
+    for attempt in range(retries):
         try:
-            async with AsyncAnthropic(api_key=config.api_key) as client:
-                response = await client.messages.create(
-                    model=config.model,
-                    max_tokens=MAX_OUTPUT_TOKENS,
-                    system=system_instruction,
-                    messages=[{"role": "user", "content": prompt}],
-                )
+            response = await client.messages.create(
+                model=config.model,
+                max_tokens=MAX_OUTPUT_TOKENS,
+                system=system_instruction,
+                messages=[{"role": "user", "content": prompt}],
+            )
             _record_usage(response)
             return "".join(
                 block.text
@@ -65,7 +109,7 @@ async def generate(
                 if getattr(block, "type", None) == "text"
             )
         except _RETRYABLE_ERRORS as error:
-            if attempt < config.retry - 1:
+            if attempt < retries - 1:
                 await asyncio.sleep(backoff(attempt))
                 continue
             raise error
