@@ -2,10 +2,9 @@
 FROM ghcr.io/astral-sh/uv:python3.13-bookworm-slim
 
 # Install system dependencies including FFmpeg
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
-    curl \
-    jq \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Install the project into `/app`
