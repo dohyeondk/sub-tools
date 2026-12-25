@@ -16,16 +16,20 @@ def _reset_openrouter_state(monkeypatch):
     monkeypatch.setattr(openrouter, "_temp_files", set())
     monkeypatch.setattr(openrouter, "_send_files", {})
     monkeypatch.setattr(openrouter, "_audio_cache", {})
+    monkeypatch.setattr(openrouter, "_mp3_fallback_models", set())
     monkeypatch.setattr(openrouter, "usage", {})
     monkeypatch.setattr(config, "openrouter_api_key", "test-key")
     monkeypatch.setattr(config, "provider", "openrouter")
     monkeypatch.setattr(config, "audio_model", None)
+    monkeypatch.setattr(config, "tts_model", None)
+    monkeypatch.setattr(config, "tts_voice", None)
 
 
 class _FakeClient:
-    def __init__(self, *, send_async=None, stt_async=None):
+    def __init__(self, *, send_async=None, stt_async=None, tts_async=None):
         self.chat = SimpleNamespace(send_async=send_async)
         self.stt = SimpleNamespace(create_transcription_multipart_async=stt_async)
+        self.tts = SimpleNamespace(create_speech_async=tts_async)
 
     async def __aenter__(self):
         return self
@@ -279,3 +283,123 @@ async def test_transcribe_via_api_retries_transient_errors(monkeypatch, tmp_path
     assert result == "1\n00:00:00,000 --> 00:00:01,000\nHi\n"
     assert calls == 2
     assert sleeps == [5]
+
+
+class _FakeAudioResponse:
+    def __init__(self, content: bytes):
+        self.content = content
+
+    async def aread(self):
+        return self.content
+
+
+def _openrouter_error(status: int, message: str) -> errors.OpenRouterError:
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/audio/speech")
+    response = httpx.Response(
+        status, json={"error": {"code": status, "message": message}}, request=request
+    )
+    if status == 400:
+        data = errors.BadRequestResponseErrorData.model_validate(response.json())
+        return errors.BadRequestResponseError(data, response, response.text)
+    if status == 401:
+        data = errors.UnauthorizedResponseErrorData.model_validate(response.json())
+        return errors.UnauthorizedResponseError(data, response, response.text)
+    if status == 500:
+        data = errors.InternalServerResponseErrorData.model_validate(response.json())
+        return errors.InternalServerResponseError(data, response, response.text)
+    return errors.OpenRouterDefaultError("API error occurred", response, response.text)
+
+
+@pytest.mark.asyncio
+async def test_speak_requests_wav_by_default(monkeypatch):
+    seen = []
+
+    async def fake_tts_async(**kwargs):
+        seen.append(kwargs)
+        return _FakeAudioResponse(b"wav-bytes")
+
+    monkeypatch.setattr(
+        openrouter, "_client", lambda: _FakeClient(tts_async=fake_tts_async)
+    )
+
+    data = await openrouter.speak("Hello", "English")
+    assert data == b"wav-bytes"
+    assert seen == [
+        {
+            "model": openrouter.DEFAULT_TTS_MODEL,
+            "input": "Hello",
+            "voice": openrouter.DEFAULT_TTS_VOICE,
+            "response_format": "wav",
+        }
+    ]
+    assert openrouter.usage[openrouter.DEFAULT_TTS_MODEL]["requests"] == 1
+    assert openrouter.usage[openrouter.DEFAULT_TTS_MODEL]["tts_characters"] == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        _openrouter_error(400, "Unsupported response_format: wav"),
+        _openrouter_error(422, "Invalid audio_format"),
+        ValueError("response_format must be 'mp3' or 'pcm'"),
+    ],
+)
+async def test_speak_falls_back_to_mp3_and_caches_per_model(monkeypatch, error):
+    calls = []
+
+    async def fake_tts_async(**kwargs):
+        calls.append((kwargs["model"], kwargs["response_format"]))
+        if kwargs["model"] == "provider/no-wav" and kwargs["response_format"] == "wav":
+            raise error
+        return _FakeAudioResponse(f"{kwargs['response_format']}-bytes".encode())
+
+    monkeypatch.setattr(
+        openrouter, "_client", lambda: _FakeClient(tts_async=fake_tts_async)
+    )
+
+    monkeypatch.setattr(config, "tts_model", "provider/no-wav")
+    assert await openrouter.speak("One", "English") == b"mp3-bytes"
+    assert await openrouter.speak("Two", "English") == b"mp3-bytes"
+
+    monkeypatch.setattr(config, "tts_model", "provider/supports-wav")
+    assert await openrouter.speak("Three", "English") == b"wav-bytes"
+
+    assert calls == [
+        ("provider/no-wav", "wav"),
+        ("provider/no-wav", "mp3"),
+        ("provider/no-wav", "mp3"),
+        ("provider/supports-wav", "wav"),
+    ]
+    assert openrouter.usage["provider/no-wav"]["requests"] == 2
+    assert openrouter.usage["provider/no-wav"]["tts_characters"] == 6
+    assert openrouter.usage["provider/supports-wav"]["requests"] == 1
+    assert openrouter.usage["provider/supports-wav"]["tts_characters"] == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        _openrouter_error(401, "Invalid API key for wav"),
+        _openrouter_error(500, "Server failed generating wav"),
+        _openrouter_error(400, "Invalid voice"),
+        RuntimeError("boom"),
+    ],
+)
+async def test_speak_does_not_fall_back_on_unrelated_errors(monkeypatch, error):
+    formats = []
+
+    async def fake_tts_async(**kwargs):
+        formats.append(kwargs["response_format"])
+        raise error
+
+    monkeypatch.setattr(
+        openrouter, "_client", lambda: _FakeClient(tts_async=fake_tts_async)
+    )
+
+    with pytest.raises(type(error)):
+        await openrouter.speak("Hello", "English")
+
+    assert formats == ["wav"]
+    assert openrouter._mp3_fallback_models == set()
