@@ -10,8 +10,11 @@ extracted to MP3 so every variant scores the same input.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -55,8 +58,54 @@ def _post(params: dict) -> dict:
 
 def _download(url: str, destination: Path) -> None:
     request = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(request, timeout=600) as response:
-        destination.write_bytes(response.read())
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=destination.parent, prefix=f".{destination.name}.", suffix=".part"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with (
+            urllib.request.urlopen(request, timeout=600) as response,
+            os.fdopen(tmp_fd, "wb") as handle,
+        ):
+            tmp_fd = -1
+            shutil.copyfileobj(response, handle)
+        os.replace(tmp_path, destination)
+    except BaseException:
+        if tmp_fd >= 0:
+            os.close(tmp_fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _extract_audio(source: Path, audio_path: Path) -> None:
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=audio_path.parent, prefix=f".{audio_path.stem}.", suffix=".mp3"
+    )
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(source),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-b:a",
+                "64k",
+                str(tmp_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        os.replace(tmp_path, audio_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _duration(seconds: float, audio_path: Path) -> float:
@@ -98,9 +147,15 @@ def main() -> None:
     urls = {}
     durations = {}
     for page in info["query"]["pages"].values():
-        image = page["imageinfo"][0]
+        page_title = page.get("title", "<unknown>")
+        imageinfo = page.get("imageinfo")
+        if not imageinfo:
+            raise RuntimeError(f"Missing imageinfo for Commons page: {page_title}")
+        image = imageinfo[0]
+        if "url" not in image:
+            raise RuntimeError(f"Missing imageinfo url for Commons page: {page_title}")
         metadata = {m["name"]: m["value"] for m in image.get("metadata") or []}
-        title = page["title"][len("File:") :]
+        title = page_title.removeprefix("File:")
         # The API appends analytics query params; keep the bare download URL.
         urls[title] = urllib.parse.urljoin(
             image["url"], urllib.parse.urlparse(image["url"]).path
@@ -118,12 +173,20 @@ def main() -> None:
             ),
         }
     )
-    subtitles = {
-        page["title"][len("TimedText:") : -len(".en.srt")]: page["revisions"][0][
-            "slots"
-        ]["main"]["*"]
-        for page in tracks["query"]["pages"].values()
-    }
+    subtitles = {}
+    for page in tracks["query"]["pages"].values():
+        page_title = page.get("title", "<unknown>")
+        revisions = page.get("revisions")
+        if not revisions:
+            raise RuntimeError(f"Missing revisions for Commons page: {page_title}")
+        try:
+            content = revisions[0]["slots"]["main"]["*"]
+        except (KeyError, TypeError) as exc:
+            raise RuntimeError(
+                f"Missing revision content for Commons page: {page_title}"
+            ) from exc
+        title = page_title.removeprefix("TimedText:").removesuffix(".en.srt")
+        subtitles[title] = content
 
     manifest = []
     for name, title in SAMPLES.items():
@@ -135,28 +198,11 @@ def main() -> None:
         )
 
         audio_path = AUDIO_DIR / f"{name}.mp3"
-        if not audio_path.exists():
+        if not audio_path.exists() or audio_path.stat().st_size == 0:
             source = MEDIA_DIR / title
-            if not source.exists():
+            if not source.exists() or source.stat().st_size == 0:
                 _download(urls[title], source)
-            subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    str(source),
-                    "-vn",
-                    "-ac",
-                    "1",
-                    "-ar",
-                    "16000",
-                    "-b:a",
-                    "64k",
-                    str(audio_path),
-                ],
-                check=True,
-                capture_output=True,
-            )
+            _extract_audio(source, audio_path)
 
         duration = _duration(durations[title], audio_path)
         manifest.append(
