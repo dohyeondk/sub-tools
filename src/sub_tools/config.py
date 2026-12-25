@@ -98,9 +98,8 @@ class Config:
 
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "provider" and hasattr(self, "_provider_explicit"):
-            if value is not None:
-                value = normalize_provider(value)
-            object.__setattr__(self, "_provider_explicit", value is not None)
+            self.set_provider(value, explicit=value is not None)
+            return
         if name == "model" and hasattr(self, "_provider_explicit"):
             object.__setattr__(self, name, value)
             if not self._provider_explicit:
