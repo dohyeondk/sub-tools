@@ -9,8 +9,10 @@ includes timestamped segments.
 
 import asyncio
 import atexit
+import io
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -183,21 +185,21 @@ async def generate(
 async def _transcribe_via_api(model: str) -> str | None:
     """Use OpenRouter's SDK STT endpoint and preserve returned segments."""
     send_path, _ = _send_file()
+    audio_bytes = await asyncio.to_thread(Path(send_path).read_bytes)
     attempts = max(1, config.retry)
     async with _client() as client:
         for attempt in range(attempts):
             try:
-                with open(send_path, "rb") as audio:
-                    result = await client.stt.create_transcription_multipart_async(
-                        file={
-                            "file_name": os.path.basename(send_path),
-                            "content": audio,
-                        },
-                        model=model,
-                        language=config.source_language,
-                        response_format="verbose_json",
-                        timestamp_granularities=["segment"],
-                    )
+                result = await client.stt.create_transcription_multipart_async(
+                    file={
+                        "file_name": os.path.basename(send_path),
+                        "content": io.BytesIO(audio_bytes),
+                    },
+                    model=model,
+                    language=config.source_language,
+                    response_format="verbose_json",
+                    timestamp_granularities=["segment"],
+                )
                 _record_transcription_usage(model, result.usage)
                 if result.segments:
                     return _segments_to_srt(result.segments)
@@ -323,7 +325,7 @@ def _message_text(message) -> str | None:
 
 
 def _segments_to_srt(segments: list[Any]) -> str:
-    cues = []
+    cues: list[str] = []
     for segment in segments:
         start_seconds = float(_field(segment, "start", 0))
         end_seconds = float(_field(segment, "end", start_seconds))

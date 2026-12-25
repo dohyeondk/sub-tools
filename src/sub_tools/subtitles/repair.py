@@ -261,7 +261,7 @@ def _restore_from_reference(cues: list[dict], reference: str) -> tuple[list[dict
 
     if len(source) == len(cues):
         restored = 0
-        for original, translated in zip(source, cues):
+        for original, translated in zip(source, cues, strict=True):
             if (translated["start"], translated["end"]) != (
                 original["start"],
                 original["end"],

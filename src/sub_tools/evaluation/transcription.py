@@ -19,7 +19,6 @@ from suber.metrics.jiwer_interface import calculate_word_error_rate
 from suber.metrics.sacrebleu_interface import calculate_sacrebleu_metric
 from suber.metrics.suber import calculate_SubER
 
-
 SUBER_LANGUAGE_CODES = {"zh", "ja", "ko"}
 
 EVALUATION_METHODOLOGY = {

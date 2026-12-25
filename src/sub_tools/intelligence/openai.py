@@ -13,7 +13,10 @@ bitrate; that keeps roughly an hour of audio within one call.
 
 import asyncio
 import atexit
-from typing import Optional
+import io
+import os
+from pathlib import Path
+from typing import Any
 
 import openai
 from openai import AsyncOpenAI
@@ -188,7 +191,7 @@ def _extension(path: str) -> str:
     return audio_input.extension(path)
 
 
-def _whisper_language(language: Optional[str]) -> Optional[str]:
+def _whisper_language(language: str | None) -> str | None:
     """
     Normalize a BCP-47 language tag (e.g. en-US) to its primary ISO 639-1 subtag.
     """
@@ -211,10 +214,10 @@ def _compress(path: str) -> str:
 
 async def generate(
     system_instruction: str,
-    text: Optional[str] = None,
+    text: str | None = None,
     with_audio: bool = True,
     thinking_level: str | None = None,
-) -> Optional[str]:
+) -> str | None:
     """
     Ask the model once for subtitles, retrying only transient failures.
     """
@@ -225,7 +228,7 @@ async def generate(
     if with_audio and uses_transcription_api(model):
         return await _transcribe_via_api(model)
 
-    content: list[dict] = []
+    content: list[dict[str, Any]] = []
     if with_audio:
         data, audio_format = prepare_audio()
         content.append(
@@ -237,18 +240,19 @@ async def generate(
     if text:
         content.append({"type": "text", "text": text})
 
-    kwargs = {"modalities": ["text"]} if with_audio else {}
+    kwargs: dict[str, Any] = {"modalities": ["text"]} if with_audio else {}
 
     retries = max(1, config.retry)
     client = _get_client()
     for attempt in range(retries):
         try:
+            messages: Any = [
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": content},
+            ]
             response = await client.chat.completions.create(
                 model=model,
-                messages=[
-                    {"role": "system", "content": system_instruction},
-                    {"role": "user", "content": content},
-                ],
+                messages=messages,
                 **kwargs,
             )
             _record_usage(model, response.usage)
@@ -270,7 +274,7 @@ async def generate(
     return None
 
 
-async def _transcribe_via_api(model: str) -> Optional[str]:
+async def _transcribe_via_api(model: str) -> str | None:
     """
     Transcribe through the dedicated endpoint, which answers in SRT directly.
 
@@ -281,18 +285,21 @@ async def _transcribe_via_api(model: str) -> Optional[str]:
 
     send_path, _ = _send_file()
     language = _whisper_language(config.source_language)
+    audio_bytes = await asyncio.to_thread(Path(send_path).read_bytes)
+    filename = os.path.basename(send_path)
     retries = max(1, config.retry)
 
     client = _get_client()
     for attempt in range(retries):
         try:
-            with open(send_path, "rb") as f:
-                result = await client.audio.transcriptions.create(
-                    model=model,
-                    file=f,
-                    response_format="srt",
-                    language=language,
-                )
+            transcribe_kwargs: dict[str, Any] = {
+                "model": model,
+                "file": (filename, io.BytesIO(audio_bytes)),
+                "response_format": "srt",
+            }
+            if language is not None:
+                transcribe_kwargs["language"] = language
+            result = await client.audio.transcriptions.create(**transcribe_kwargs)
             bucket = usage_bucket(usage, model, transcribe_seconds=0)
             bucket["requests"] += 1
             bucket["transcribe_seconds"] += audio_duration(resolve_audio_path()) or 0
@@ -317,7 +324,7 @@ async def speak(text: str, language: str) -> bytes:
     Turn one piece of text into speech, returned as WAV bytes.
     """
     model = config.tts_model or DEFAULT_TTS_MODEL
-    kwargs = {
+    kwargs: dict[str, Any] = {
         "model": model,
         "voice": config.tts_voice or DEFAULT_TTS_VOICE,
         "input": text,

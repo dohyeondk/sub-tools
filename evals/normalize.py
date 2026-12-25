@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 
 from paths import model_variant
-
 from sub_tools.subtitles.repair import repair_subtitles
 
 ROOT = Path(__file__).parent

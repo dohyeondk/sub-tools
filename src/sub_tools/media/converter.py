@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 import shutil
@@ -20,10 +21,8 @@ def _temp_output_path(output_path: str) -> str:
 
 def _unlink_quietly(path: str | None) -> None:
     if path is not None:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(path)
-        except OSError:
-            pass
 
 
 def download_from_url() -> None:
@@ -32,6 +31,9 @@ def download_from_url() -> None:
     """
     if should_skip(config.video_file):
         return
+
+    if not config.url:
+        raise ValueError("No input URL configured for media download.")
 
     video_path = output_path(config.video_file)
     tmp_path: str | None = None
@@ -46,7 +48,7 @@ def download_from_url() -> None:
         raise RuntimeError(
             f"Failed to download media from {config.url}: "
             f"{e.stderr.decode(errors='replace') if e.stderr else str(e)}"
-        )
+        ) from e
     finally:
         _unlink_quietly(tmp_path)
 
@@ -88,7 +90,7 @@ def video_to_audio() -> None:
         raise RuntimeError(
             f"Failed to convert video to audio: "
             f"{e.stderr.decode(errors='replace') if e.stderr else str(e)}"
-        )
+        ) from e
     finally:
         _unlink_quietly(tmp_path)
 
@@ -169,4 +171,4 @@ def media_to_signature() -> None:
         raise RuntimeError(
             f"Failed to generate signature: "
             f"{e.stderr.decode(errors='replace') if e.stderr else str(e)}"
-        )
+        ) from e

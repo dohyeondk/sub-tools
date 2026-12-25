@@ -14,7 +14,6 @@ from .media.converter import download_from_url, media_to_signature, video_to_aud
 from .system.console import error, header, warning
 from .system.file import ensure_output_directory
 
-
 AI_TASKS = ("transcribe", "translate", "dub")
 
 

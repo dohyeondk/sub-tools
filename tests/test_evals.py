@@ -182,10 +182,10 @@ class TestCorpusUserAgent:
         eval_corpus = _load_eval_module("corpus")
         expected_version = version("sub-tools")
 
-        assert eval_corpus.UA == (
+        assert (
             f"sub-tools-eval/{expected_version} "
             "(https://github.com/dohyeondk/sub-tools)"
-        )
+        ) == eval_corpus.UA
         assert "sub-tools-eval/0.8 " not in eval_corpus.UA
 
     def test_resolve_version_falls_back_when_metadata_missing(self, monkeypatch):
