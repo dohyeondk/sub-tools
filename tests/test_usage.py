@@ -25,6 +25,43 @@ def _clear_provider_modules(monkeypatch):
         monkeypatch.delitem(sys.modules, name, raising=False)
 
 
+class TestUsageBucket:
+    def test_creates_default_bucket_with_optional_extras(self):
+        store: dict[str, dict[str, int | float]] = {}
+
+        base = usage_mod.usage_bucket(store, "claude-sonnet-4")
+        extra = usage_mod.usage_bucket(store, "whisper-1", transcribe_seconds=0)
+
+        assert base == {
+            "requests": 0,
+            "input_tokens": 0,
+            "audio_input_tokens": 0,
+            "output_tokens": 0,
+            "tts_characters": 0,
+        }
+        assert extra == {
+            "requests": 0,
+            "input_tokens": 0,
+            "audio_input_tokens": 0,
+            "output_tokens": 0,
+            "tts_characters": 0,
+            "transcribe_seconds": 0,
+        }
+
+    def test_reuses_existing_bucket_without_overwriting_counters(self):
+        store: dict[str, dict[str, int | float]] = {}
+
+        bucket = usage_mod.usage_bucket(store, "gemini-3.8-flash", tts_output_tokens=0)
+        bucket["requests"] = 3
+        bucket["tts_output_tokens"] = 42
+
+        same = usage_mod.usage_bucket(store, "gemini-3.8-flash", tts_output_tokens=0)
+
+        assert same is bucket
+        assert same["requests"] == 3
+        assert same["tts_output_tokens"] == 42
+
+
 class TestCollectUsage:
     def test_returns_empty_when_no_provider_modules_loaded(self, monkeypatch):
         _clear_provider_modules(monkeypatch)

@@ -12,6 +12,25 @@ PROVIDER_MODULES = (
 )
 
 
+def usage_bucket(
+    usage: dict[str, dict[str, int | float]],
+    model: str,
+    **extra: int | float,
+) -> dict[str, int | float]:
+    """Return the per-model usage counter dict, creating it with defaults if missing."""
+    return usage.setdefault(
+        model,
+        {
+            "requests": 0,
+            "input_tokens": 0,
+            "audio_input_tokens": 0,
+            "output_tokens": 0,
+            "tts_characters": 0,
+            **extra,
+        },
+    )
+
+
 def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 

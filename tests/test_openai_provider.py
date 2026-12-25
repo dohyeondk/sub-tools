@@ -8,6 +8,7 @@ import openai
 import pytest
 
 from sub_tools.config import config
+from sub_tools.intelligence import audio_input
 from sub_tools.intelligence import openai as openai_provider
 
 
@@ -70,8 +71,8 @@ def test_compress_deletes_temp_file_and_replaces_invalid_stderr(tmp_path, monkey
             stderr=b"ffmpeg error \xff\xfe",
         )
 
-    monkeypatch.setattr(openai_provider.tempfile, "mkstemp", fake_mkstemp)
-    monkeypatch.setattr(openai_provider.subprocess, "run", fake_run)
+    monkeypatch.setattr(audio_input.tempfile, "mkstemp", fake_mkstemp)
+    monkeypatch.setattr(audio_input.subprocess, "run", fake_run)
 
     with pytest.raises(RuntimeError, match="ffmpeg error \ufffd\ufffd"):
         openai_provider._compress(str(source))
@@ -92,8 +93,8 @@ def test_compress_deletes_temp_file_when_ffmpeg_missing(tmp_path, monkeypatch):
     def fake_run(cmd, check, capture_output):
         raise FileNotFoundError("ffmpeg not found")
 
-    monkeypatch.setattr(openai_provider.tempfile, "mkstemp", fake_mkstemp)
-    monkeypatch.setattr(openai_provider.subprocess, "run", fake_run)
+    monkeypatch.setattr(audio_input.tempfile, "mkstemp", fake_mkstemp)
+    monkeypatch.setattr(audio_input.subprocess, "run", fake_run)
 
     with pytest.raises(RuntimeError, match="ffmpeg not found"):
         openai_provider._compress(str(source))

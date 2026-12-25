@@ -14,6 +14,7 @@ from anthropic import AsyncAnthropic
 
 from ..config import config
 from .retry import backoff
+from .usage import usage_bucket
 
 MAX_OUTPUT_TOKENS = 16_384
 
@@ -125,21 +126,8 @@ async def speak(text: str, language: str) -> bytes:
     )
 
 
-def _bucket(model: str) -> dict:
-    return usage.setdefault(
-        model,
-        {
-            "requests": 0,
-            "input_tokens": 0,
-            "audio_input_tokens": 0,
-            "output_tokens": 0,
-            "tts_characters": 0,
-        },
-    )
-
-
 def _record_usage(response) -> None:
-    bucket = _bucket(config.model)
+    bucket = usage_bucket(usage, config.model)
     bucket["requests"] += 1
     response_usage = getattr(response, "usage", None)
     if response_usage:

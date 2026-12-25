@@ -22,6 +22,7 @@ from google.genai import types
 from ..config import config
 from ..system.file import resolve_audio_path
 from .retry import backoff
+from .usage import usage_bucket
 
 DEFAULT_TTS_MODEL = "gemini-2.5-flash-preview-tts"
 DEFAULT_TTS_VOICE = "Sadaltager"
@@ -289,7 +290,7 @@ async def speak(text: str, language: str) -> bytes:
     )
 
     model = config.tts_model or DEFAULT_TTS_MODEL
-    bucket = _bucket(model)
+    bucket = usage_bucket(usage, model, tts_output_tokens=0)
     bucket["requests"] += 1
     bucket["tts_characters"] += len(text)
     meta = getattr(response, "usage_metadata", None)
@@ -310,25 +311,11 @@ async def speak(text: str, language: str) -> bytes:
     return _pcm_to_wav(pcm)
 
 
-def _bucket(model: str) -> dict:
-    return usage.setdefault(
-        model,
-        {
-            "requests": 0,
-            "input_tokens": 0,
-            "audio_input_tokens": 0,
-            "output_tokens": 0,
-            "tts_characters": 0,
-            "tts_output_tokens": 0,
-        },
-    )
-
-
 def _record_usage(response) -> None:
     meta = getattr(response, "usage_metadata", None)
     if not meta:
         return
-    bucket = _bucket(config.model)
+    bucket = usage_bucket(usage, config.model, tts_output_tokens=0)
     bucket["requests"] += 1
     bucket["input_tokens"] += meta.prompt_token_count or 0
     bucket["output_tokens"] += (meta.candidates_token_count or 0) + (

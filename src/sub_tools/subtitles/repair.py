@@ -183,7 +183,7 @@ def _normalize_timestamps(lines: list[str]) -> tuple[list[str], int]:
         if start is None or end is None:
             result.append(line)
             continue
-        rendered = f"{_stamp(start)} --> {_stamp(end)}"
+        rendered = f"{format_timestamp(start)} --> {format_timestamp(end)}"
         if rendered != line.strip():
             count += 1
         result.append(rendered)
@@ -316,11 +316,11 @@ def _seconds(stamp: str) -> float | None:
     return hours * 3600 + minutes * 60 + seconds + milliseconds / 1000
 
 
-def _stamp(seconds: float) -> str:
+def format_timestamp(seconds: float) -> str:
     """
     Render seconds as an SRT timestamp.
     """
-    milliseconds = max(0, int(round(seconds * 1000)))
+    milliseconds = max(0, round(seconds * 1000))
     hours, rest = divmod(milliseconds, 3_600_000)
     minutes, rest = divmod(rest, 60_000)
     whole, fraction = divmod(rest, 1000)
@@ -332,7 +332,7 @@ def _render(cues: list[dict]) -> str:
     Serialize cues back to SRT, renumbered from one.
     """
     blocks = [
-        f"{index}\n{_stamp(cue['start'])} --> {_stamp(cue['end'])}\n{cue['text']}\n"
+        f"{index}\n{format_timestamp(cue['start'])} --> {format_timestamp(cue['end'])}\n{cue['text']}\n"
         for index, cue in enumerate(cues, start=1)
     ]
     return "\n".join(blocks)
