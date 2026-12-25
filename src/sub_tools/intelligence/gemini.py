@@ -6,12 +6,17 @@ only talks to the API.
 """
 
 import asyncio
+import atexit
+from datetime import datetime, timezone
 import io
+import os
+import time
 import wave
 from typing import Optional
 
 from google import genai
 from google.api_core import exceptions as google_exceptions
+from google.genai import errors as genai_errors
 from google.genai import types
 
 from ..config import config
@@ -23,11 +28,146 @@ DEFAULT_TTS_VOICE = "Sadaltager"
 # The TTS endpoint returns raw PCM at this shape.
 TTS_SAMPLE_RATE = 24_000
 
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+FILE_POLL_INTERVAL_SECONDS = 1.0
+FILE_POLL_TIMEOUT_SECONDS = 120.0
+
 # Token and character counts per model, for cost accounting. TTS characters
 # are tracked because that is what pricing quotes.
 usage: dict[str, dict] = {}
 
-_uploaded_files: dict[str, types.File] = {}
+_clients: dict[str | None, genai.Client] = {}
+_uploaded_files: dict[tuple[str, int, int], types.File] = {}
+_uploaded_api_keys: dict[tuple[str, int, int], str | None] = {}
+
+
+def _get_client(api_key: str | None = None) -> genai.Client:
+    """
+    Return a cached Gemini client for the given (or configured) API key.
+    """
+    key = config.api_key if api_key is None else api_key
+    client = _clients.get(key)
+    if client is None:
+        client = genai.Client(api_key=key)
+        _clients[key] = client
+    return client
+
+
+def reset_clients() -> None:
+    """
+    Clear cached Gemini SDK clients.
+    """
+    _clients.clear()
+
+
+def _delete_remote_file(client: genai.Client, file_obj: types.File) -> None:
+    """
+    Delete a remote Gemini file if it has a name, ignoring cleanup errors.
+    """
+    name = getattr(file_obj, "name", None)
+    if not name:
+        return
+    try:
+        client.files.delete(name=name)
+    except Exception:
+        pass
+
+
+def cleanup_uploaded_files() -> None:
+    """
+    Delete tracked uploaded remote files and clear the upload cache.
+    """
+    for key, uploaded in list(_uploaded_files.items()):
+        api_key = _uploaded_api_keys.get(key, config.api_key)
+        _delete_remote_file(_get_client(api_key), uploaded)
+    _uploaded_files.clear()
+    _uploaded_api_keys.clear()
+
+
+atexit.register(cleanup_uploaded_files)
+
+
+def _is_expired(file_obj: types.File) -> bool:
+    """
+    Return whether a cached Gemini file upload has reached its expiration time.
+    """
+    expiration_time = getattr(file_obj, "expiration_time", None)
+    if expiration_time is None:
+        return False
+    if isinstance(expiration_time, str):
+        try:
+            expiration_time = datetime.fromisoformat(
+                expiration_time.replace("Z", "+00:00")
+            )
+        except ValueError:
+            return False
+    if not isinstance(expiration_time, datetime):
+        return False
+    if expiration_time.tzinfo is None:
+        expiration_time = expiration_time.replace(tzinfo=timezone.utc)
+    return expiration_time <= datetime.now(timezone.utc)
+
+
+def _file_state_name(file_obj: types.File) -> str | None:
+    """
+    Normalize a Gemini File.state (enum or string) to an uppercase name.
+    """
+    state = getattr(file_obj, "state", None)
+    if state is None:
+        return None
+    if isinstance(state, str):
+        return state.upper()
+    name = getattr(state, "name", None)
+    return name.upper() if isinstance(name, str) else str(state).upper()
+
+
+def _wait_for_file_active(client: genai.Client, uploaded: types.File) -> types.File:
+    """
+    Poll an uploaded Gemini file until it leaves PROCESSING state.
+    """
+    state = _file_state_name(uploaded)
+    deadline = time.monotonic() + FILE_POLL_TIMEOUT_SECONDS
+
+    while state == "PROCESSING":
+        name = getattr(uploaded, "name", None)
+        if not name:
+            raise RuntimeError(
+                "Gemini uploaded file is PROCESSING but has no resource name to poll."
+            )
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Timed out waiting for Gemini file {name!r} to become ACTIVE."
+            )
+        time.sleep(FILE_POLL_INTERVAL_SECONDS)
+        uploaded = client.files.get(name=name)
+        state = _file_state_name(uploaded)
+
+    if state == "FAILED":
+        name = getattr(uploaded, "name", None)
+        error = getattr(uploaded, "error", None)
+        detail = f": {error}" if error else ""
+        raise RuntimeError(f"Gemini failed to process uploaded file {name!r}{detail}")
+
+    return uploaded
+
+
+def _is_retryable_error(error: Exception) -> bool:
+    """
+    Return whether an error represents a transient Gemini failure worth retrying.
+    """
+    if isinstance(
+        error,
+        (
+            google_exceptions.ResourceExhausted,
+            google_exceptions.ServiceUnavailable,
+            TimeoutError,
+            ConnectionError,
+        ),
+    ):
+        return True
+    if isinstance(error, genai_errors.APIError):
+        return getattr(error, "code", None) in RETRYABLE_STATUS_CODES
+    return False
 
 
 def accepts_audio() -> bool:
@@ -44,13 +184,29 @@ def can_transcribe_audio() -> bool:
 
 def prepare_audio() -> types.File:
     """
-    Upload the configured audio file once and reuse it across requests.
+    Upload the configured audio file once and reuse it while unchanged and unexpired.
     """
     path = config.audio_file
-    if path not in _uploaded_files:
-        client = genai.Client(api_key=config.api_key)
-        _uploaded_files[path] = client.files.upload(file=path)
-    return _uploaded_files[path]
+    stat = os.stat(path)
+    cache_key = (os.path.abspath(path), stat.st_size, stat.st_mtime_ns)
+    cached = _uploaded_files.get(cache_key)
+    if cached is not None:
+        if not _is_expired(cached):
+            return cached
+        _uploaded_files.pop(cache_key, None)
+        _uploaded_api_keys.pop(cache_key, None)
+
+    api_key = config.api_key
+    client = _get_client(api_key)
+    uploaded = client.files.upload(file=path)
+    try:
+        uploaded = _wait_for_file_active(client, uploaded)
+    except BaseException:
+        _delete_remote_file(client, uploaded)
+        raise
+    _uploaded_files[cache_key] = uploaded
+    _uploaded_api_keys[cache_key] = api_key
+    return uploaded
 
 
 async def generate(
@@ -65,13 +221,14 @@ async def generate(
     ``thinking_level`` is selected by the pipeline per task: transcription
     defaults to HIGH for timing quality, while translation defaults to LOW.
     """
-    client = genai.Client(api_key=config.api_key)
+    client = _get_client()
 
     parts = [prepare_audio()] if with_audio else []
     if text:
         parts.append(types.Part.from_text(text=text))
 
-    for attempt in range(config.retry):
+    retries = max(1, config.retry)
+    for attempt in range(retries):
         try:
             response = await client.aio.models.generate_content(
                 model=config.model,
@@ -79,7 +236,7 @@ async def generate(
                 config=types.GenerateContentConfig(
                     system_instruction=system_instruction,
                     thinking_config=types.ThinkingConfig(
-                        include_thoughts=True,
+                        include_thoughts=False,
                         thinking_level=_thinking_level(thinking_level or "high"),
                     ),
                 ),
@@ -87,21 +244,11 @@ async def generate(
             _record_usage(response)
             return response.text
 
-        except (
-            google_exceptions.ResourceExhausted,
-            google_exceptions.ServiceUnavailable,
-        ) as e:
-            if attempt < config.retry - 1:
-                await asyncio.sleep(backoff(attempt))
-                continue
-            raise e
         except Exception as e:
-            message = str(e)
-            # The SDK surfaces 429/503 as generic errors depending on transport.
-            if ("429" in message or "503" in message) and attempt < config.retry - 1:
+            if _is_retryable_error(e) and attempt < retries - 1:
                 await asyncio.sleep(backoff(attempt))
                 continue
-            raise e
+            raise
 
     return None
 
@@ -124,7 +271,7 @@ async def speak(text: str, language: str) -> bytes:
     """
     Turn one piece of text into speech, returned as WAV bytes.
     """
-    client = genai.Client(api_key=config.api_key)
+    client = _get_client()
 
     voice = config.tts_voice or DEFAULT_TTS_VOICE
     response = await client.aio.models.generate_content(
@@ -148,7 +295,17 @@ async def speak(text: str, language: str) -> bytes:
     if meta and meta.candidates_token_count:
         bucket["tts_output_tokens"] += meta.candidates_token_count
 
-    pcm = response.candidates[0].content.parts[0].inline_data.data
+    candidates = getattr(response, "candidates", None) or []
+    if not candidates:
+        raise RuntimeError("Gemini TTS response contained no candidates.")
+    content = getattr(candidates[0], "content", None)
+    parts = getattr(content, "parts", None) or []
+    if not parts:
+        raise RuntimeError("Gemini TTS response contained no content parts.")
+    inline_data = getattr(parts[0], "inline_data", None)
+    pcm = getattr(inline_data, "data", None)
+    if not pcm:
+        raise RuntimeError("Gemini TTS response contained no inline audio data.")
     return _pcm_to_wav(pcm)
 
 
