@@ -7,6 +7,8 @@ explicitly in config, with model-name inference retained for compatibility.
 """
 
 import asyncio
+import os
+import tempfile
 from types import ModuleType
 from typing import Callable, Optional
 
@@ -20,6 +22,8 @@ from ..config import config
 from ..media.converter import audio_duration
 from ..subtitles.repair import repair_subtitles
 from ..subtitles.validator import SubtitleValidationError, find_problems
+
+TRANSLATION_CONCURRENCY = 4
 
 
 def get_provider() -> ModuleType:
@@ -94,12 +98,14 @@ async def _transcribe() -> None:
     Reply with the SRT text now.
     """
 
-    provider.prepare_audio()
+    await asyncio.to_thread(provider.prepare_audio)
+    duration = await asyncio.to_thread(audio_duration, config.audio_file)
     await _generate_subtitles(
         output_file=f"{language_code}.srt",
         system_instruction=system_instruction,
         text=f"Transcribe this {language} audio into an SRT subtitle file.",
         thinking_level=config.transcription_thinking_level,
+        duration=duration,
     )
 
 
@@ -128,8 +134,6 @@ async def _translate() -> None:
 
     info(f"Translating with {config.model}...")
 
-    tasks = []
-
     with Progress() as progress:
         progress_task = progress.add_task(
             "Translation", total=len(target_language_codes)
@@ -138,21 +142,41 @@ async def _translate() -> None:
         # Prepare the audio once, before the concurrent tasks race to do it.
         # Text-only models translate without hearing the recording.
         provider = get_provider()
-        if provider.accepts_audio():
-            provider.prepare_audio()
+        with_audio = provider.accepts_audio()
+        if with_audio:
+            await asyncio.to_thread(provider.prepare_audio)
 
-        for language_code in target_language_codes:
-            task = asyncio.create_task(
-                _translate_language(
+        duration = (
+            await asyncio.to_thread(audio_duration, config.audio_file)
+            if with_audio or os.path.exists(config.audio_file)
+            else None
+        )
+
+        semaphore = asyncio.Semaphore(TRANSLATION_CONCURRENCY)
+
+        async def _run_language(language_code: str) -> None:
+            async with semaphore:
+                await _translate_language(
                     srt_content=srt_content,
                     source_language_code=source_language_code,
                     target_language_code=language_code,
                     completion=lambda: progress.update(progress_task, advance=1),
+                    duration=duration,
                 )
-            )
-            tasks.append(task)
 
-        await asyncio.gather(*tasks)
+        tasks = [
+            asyncio.create_task(_run_language(language_code))
+            for language_code in target_language_codes
+        ]
+
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
 
 async def _translate_language(
@@ -160,6 +184,7 @@ async def _translate_language(
     source_language_code: str,
     target_language_code: str,
     completion: Callable[[], None],
+    duration: float | None = None,
 ) -> None:
     source_language = get_language_name(source_language_code)
     target_language = get_language_name(target_language_code)
@@ -213,6 +238,7 @@ async def _translate_language(
         reference=srt_content,
         with_audio=with_audio,
         thinking_level=config.translation_thinking_level,
+        duration=duration,
     )
     completion()
 
@@ -224,6 +250,7 @@ async def _generate_subtitles(
     reference: Optional[str] = None,
     with_audio: bool = True,
     thinking_level: str | None = None,
+    duration: float | None = None,
 ) -> None:
     """
     Ask the model for subtitles, repairing and checking the answer before accepting it.
@@ -233,7 +260,6 @@ async def _generate_subtitles(
     cannot save it.
     """
     provider = get_provider()
-    duration = audio_duration(config.audio_file)
     attempts = max(1, config.retry)
     last_errors: list[str] = []
 
@@ -268,8 +294,7 @@ async def _generate_subtitles(
             _report_attempt(output_file, attempt, attempts, errors)
             continue
 
-        with open(output_file, "w", encoding="utf-8") as f:
-            f.write(repaired)
+        _write_atomic(output_file, repaired)
 
         for note in notes:
             info(f"{output_file}: repaired — {note}")
@@ -281,6 +306,33 @@ async def _generate_subtitles(
         f"Could not produce valid subtitles for {output_file} "
         f"after {attempts} attempt(s): {'; '.join(last_errors)}"
     )
+
+
+def _write_atomic(output_file: str, content: str) -> None:
+    """
+    Write content to a sibling temporary file and atomically replace output_file.
+    """
+    parent = os.path.dirname(output_file)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent or ".",
+            prefix=".subtools-",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(content)
+        os.replace(tmp_path, output_file)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _report_attempt(
