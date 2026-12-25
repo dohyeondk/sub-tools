@@ -50,6 +50,16 @@ class TestProviderInference:
         assert config.provider == "openrouter"
         assert config.resolved_provider == "openrouter"
 
+    def test_assigning_provider_none_reinfers_from_model(self):
+        config = Config(provider="openrouter", model="claude-sonnet-4")
+        config.provider = None
+        assert config.provider == "anthropic"
+        assert config.resolved_provider == "anthropic"
+
+        config.model = "gpt-5.6-luna"
+        assert config.provider == "openai"
+        assert config.resolved_provider == "openai"
+
 
 class TestOpenAIAudioRouting:
     def test_text_models_route_audio_requests_to_the_audio_model(self, monkeypatch):

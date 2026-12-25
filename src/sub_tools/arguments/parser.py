@@ -6,6 +6,31 @@ from ..config import SUPPORTED_PROVIDERS, apply_namespace, config
 from .env_default import EnvDefault
 
 
+VALID_TASKS = ("video", "audio", "signature", "transcribe", "translate", "dub")
+
+
+def _positive_int(value: str) -> int:
+    """Parse an integer that must be at least 1."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {parsed}")
+    return parsed
+
+
+def _non_negative_int(value: str) -> int:
+    """Parse an integer that must be 0 or greater."""
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"must be 0 or greater, got {parsed}")
+    return parsed
+
+
 def _resolve_version() -> str:
     """Return package version; fall back to a local dev string when unavailable."""
     try:
@@ -22,6 +47,7 @@ def build_parser() -> ArgumentParser:
         "--tasks",
         "-t",
         nargs="+",
+        choices=VALID_TASKS,
         default=list(config.tasks),
         help=(
             "List of tasks to perform (default: %(default)s). "
@@ -88,7 +114,7 @@ def build_parser() -> ArgumentParser:
     parser.add_argument(
         "--retry",
         "-r",
-        type=int,
+        type=_positive_int,
         default=config.retry,
         help="Number of times to retry the tasks (default: %(default)s).",
     )
@@ -193,14 +219,14 @@ def build_parser() -> ArgumentParser:
 
     parser.add_argument(
         "--begin-gap-threshold",
-        type=int,
+        type=_non_negative_int,
         default=config.begin_gap_threshold,
         help="Maximum allowed silence before the first subtitle, in ms (default: %(default)s). Raise it for media with music intros.",
     )
 
     parser.add_argument(
         "--end-gap-threshold",
-        type=int,
+        type=_non_negative_int,
         default=config.end_gap_threshold,
         help="Maximum allowed silence after the last subtitle, in ms (default: %(default)s). Raise it for media with credits or outros.",
     )
