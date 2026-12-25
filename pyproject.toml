@@ -5,15 +5,12 @@ description = "A robust Python toolkit for converting video content into accurat
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "audioop-lts>=0.2.1; python_version >= '3.13'",
     "anthropic>=0.52.0",
     "google-api-core>=2.28.1",
     "google-genai>=1.52.0",
     "openai>=1.68.0",
     "openrouter>=1.0.0",
     "pycountry>=24.6.1",
-    "pytest>=9.0.1",
-    "pytest-asyncio>=0.23.5",
     "rich>=13.9.4",
     "subtitle-edit-rate==0.4.0",
 ]
@@ -28,6 +25,8 @@ build-backend = "hatchling.build"
 
 [dependency-groups]
 dev = [
+    "pytest>=9.0.1",
+    "pytest-asyncio>=0.23.5",
     "ruff>=0.13",
 ]
 
