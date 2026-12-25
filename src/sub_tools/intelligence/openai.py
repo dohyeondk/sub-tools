@@ -12,6 +12,7 @@ bitrate; that keeps roughly an hour of audio within one call.
 """
 
 import asyncio
+import atexit
 import base64
 import os
 import subprocess
@@ -34,8 +35,6 @@ AUDIO_MODEL_PREFIXES = (
     "gpt-audio",
     "gpt-4o-audio",
     "gpt-4o-mini-audio",
-    "gpt-realtime",
-    "gpt-4o-mini-realtime",
 )
 
 # Model families served by the dedicated transcription endpoint, which returns
@@ -92,6 +91,34 @@ def generation_model(with_audio: bool) -> str:
 
 
 _send_files: dict[str, tuple[str, str]] = {}
+_temp_files: set[str] = set()
+
+
+def _remove_temp_file(path: str) -> None:
+    """
+    Delete a temporary audio file if it still exists and stop tracking it.
+    """
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    _temp_files.discard(path)
+
+
+def cleanup_temp_files() -> None:
+    """
+    Remove tracked temporary files and clear cache entries referencing them.
+    """
+    removed = set(_temp_files)
+    for path in list(removed):
+        _remove_temp_file(path)
+    for key, (send_path, _) in list(_send_files.items()):
+        if send_path in removed:
+            _send_files.pop(key, None)
+            _audio_cache.pop(key, None)
+
+
+atexit.register(cleanup_temp_files)
 
 
 def _send_file() -> tuple[str, str]:
@@ -107,6 +134,7 @@ def _send_file() -> tuple[str, str]:
         if os.path.getsize(path) > MAX_FILE_BYTES:
             send_path, extension = _compress(path), "mp3"
             if os.path.getsize(send_path) > MAX_FILE_BYTES:
+                _remove_temp_file(send_path)
                 raise RuntimeError(
                     f"{path} is still too large for OpenAI audio input after "
                     f"re-encoding at {COMPRESS_BITRATE}bit/s; the cap allows about "
@@ -133,12 +161,23 @@ def _extension(path: str) -> str:
     return os.path.splitext(path)[1].lstrip(".").lower() or "mp3"
 
 
+def _whisper_language(language: Optional[str]) -> Optional[str]:
+    """
+    Normalize a BCP-47 language tag (e.g. en-US) to its primary ISO 639-1 subtag.
+    """
+    if not language:
+        return None
+    primary = language.strip().replace("_", "-").split("-", 1)[0].lower()
+    return primary or None
+
+
 def _compress(path: str) -> str:
     """
     Re-encode the audio as mono low-bitrate MP3 so it fits in one request.
     """
     fd, compressed = tempfile.mkstemp(suffix=".mp3")
     os.close(fd)
+    _temp_files.add(compressed)
     cmd = [
         "ffmpeg",
         "-y",
@@ -155,10 +194,16 @@ def _compress(path: str) -> str:
     try:
         subprocess.run(cmd, check=True, capture_output=True)
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
-        stderr = e.stderr.decode() if getattr(e, "stderr", None) else str(e)
+        _remove_temp_file(compressed)
+        stderr = (
+            e.stderr.decode(errors="replace") if getattr(e, "stderr", None) else str(e)
+        )
         raise RuntimeError(
             f"Failed to compress {path} for OpenAI audio input: {stderr}"
-        )
+        ) from e
+    except BaseException:
+        _remove_temp_file(compressed)
+        raise
 
     info(
         f"Compressed {path} for OpenAI audio input: "
@@ -198,8 +243,9 @@ async def generate(
 
     kwargs = {"modalities": ["text"]} if with_audio else {}
 
+    retries = max(1, config.retry)
     async with AsyncOpenAI(api_key=config.api_key) as client:
-        for attempt in range(config.retry):
+        for attempt in range(retries):
             try:
                 response = await client.chat.completions.create(
                     model=model,
@@ -210,14 +256,17 @@ async def generate(
                     **kwargs,
                 )
                 _record_usage(model, response.usage)
+                if not response.choices:
+                    return None
                 return response.choices[0].message.content
 
             except (
                 openai.RateLimitError,
                 openai.InternalServerError,
                 openai.APIConnectionError,
+                openai.APITimeoutError,
             ) as e:
-                if attempt < config.retry - 1:
+                if attempt < retries - 1:
                     await asyncio.sleep(backoff(attempt))
                     continue
                 raise e
@@ -235,16 +284,18 @@ async def _transcribe_via_api(model: str) -> Optional[str]:
     from ..media.converter import audio_duration
 
     send_path, _ = _send_file()
+    language = _whisper_language(config.source_language)
+    retries = max(1, config.retry)
 
     async with AsyncOpenAI(api_key=config.api_key) as client:
-        for attempt in range(config.retry):
+        for attempt in range(retries):
             try:
                 with open(send_path, "rb") as f:
                     result = await client.audio.transcriptions.create(
                         model=model,
                         file=f,
                         response_format="srt",
-                        language=config.source_language,
+                        language=language,
                     )
                 bucket = _bucket(model)
                 bucket["requests"] += 1
@@ -257,8 +308,9 @@ async def _transcribe_via_api(model: str) -> Optional[str]:
                 openai.RateLimitError,
                 openai.InternalServerError,
                 openai.APIConnectionError,
+                openai.APITimeoutError,
             ) as e:
-                if attempt < config.retry - 1:
+                if attempt < retries - 1:
                     await asyncio.sleep(backoff(attempt))
                     continue
                 raise e
@@ -271,15 +323,19 @@ async def speak(text: str, language: str) -> bytes:
     Turn one piece of text into speech, returned as WAV bytes.
     """
     model = config.tts_model or DEFAULT_TTS_MODEL
+    kwargs = {
+        "model": model,
+        "voice": config.tts_voice or DEFAULT_TTS_VOICE,
+        "input": text,
+        "response_format": "wav",
+    }
+    if not model.lower().startswith("tts-1"):
+        kwargs["instructions"] = (
+            f"Speak naturally in {language}, matching the pace of subtitles."
+        )
 
     async with AsyncOpenAI(api_key=config.api_key) as client:
-        response = await client.audio.speech.create(
-            model=model,
-            voice=config.tts_voice or DEFAULT_TTS_VOICE,
-            input=text,
-            instructions=f"Speak naturally in {language}, matching the pace of subtitles.",
-            response_format="wav",
-        )
+        response = await client.audio.speech.create(**kwargs)
         data = response.read()
 
     bucket = _bucket(model)
