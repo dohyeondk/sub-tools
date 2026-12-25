@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 import sys
 
 from .transcription import EVALUATION_METHODOLOGY, authoritative_metrics
@@ -44,11 +45,31 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _escape_markdown_cell(value: str) -> str:
+    return (
+        value.replace("\r\n", " ")
+        .replace("\n", " ")
+        .replace("\r", " ")
+        .replace("|", r"\|")
+    )
+
+
+def _format_markdown_code(value: str) -> str:
+    escaped = _escape_markdown_cell(value)
+    longest = max(
+        (len(match.group(0)) for match in re.finditer(r"`+", escaped)), default=0
+    )
+    fence = "`" * (longest + 1)
+    if escaped.startswith("`") or escaped.endswith("`"):
+        return f"{fence} {escaped} {fence}"
+    return f"{fence}{escaped}{fence}"
+
+
 def _markdown(report: dict) -> str:
     lines = [
         "# Transcription evaluation",
         "",
-        f"Reference: `{report['reference']}` · `{report['language']}`",
+        f"Reference: {_format_markdown_code(report['reference'])} · {_format_markdown_code(report['language'])}",
         "",
         "All scores below are calculated by the pinned [`subtitle-edit-rate==0.4.0`](https://pypi.org/project/subtitle-edit-rate/) package. SubER is timing- and segmentation-aware; AS-* metrics use automatic Levenshtein segmentation alignment, and t-* metrics use package timing alignment. Lower is better for SubER, AS-WER, AS-CER, AS-TER, t-WER, t-CER, and t-TER; higher is better for AS-BLEU, AS-chrF, t-BLEU, and t-chrF.",
         "",
@@ -59,7 +80,7 @@ def _markdown(report: dict) -> str:
         metrics = variant["metrics"]
         lines.append(
             "| {name} | {suber:.3f}% | {as_wer:.3f}% | {as_cer:.3f}% | {as_bleu:.3f} | {as_ter:.3f}% | {as_chrf:.3f} | {t_wer:.3f}% | {t_cer:.3f}% | {t_bleu:.3f} | {t_ter:.3f}% | {t_chrf:.3f} |".format(
-                name=variant["name"],
+                name=_escape_markdown_cell(variant["name"]),
                 suber=metrics["suber"],
                 as_wer=metrics["as_wer"],
                 as_cer=metrics["as_cer"],
