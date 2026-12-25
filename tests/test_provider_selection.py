@@ -45,6 +45,9 @@ def test_openrouter_routes_audio_and_transcription_models(monkeypatch):
     assert openrouter.generation_model(with_audio=True) == config.model
 
     monkeypatch.setattr(config, "model", "openai/gpt-4o")
+    assert openrouter.accepts_audio() is False
+
+    monkeypatch.setattr(config, "model", "openai/gpt-4o-audio-preview")
     assert openrouter.accepts_audio() is True
 
 
