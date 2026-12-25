@@ -13,6 +13,7 @@ sub-tools is a Python toolkit for converting video/audio content into accurate, 
 # If `uv` is not on PATH: source ~/.local/bin/env
 uv run ruff check .
 uv run ruff format --check .
+uv run mypy
 uv run pytest -m "not slow"
 uv run sub-tools --help
 ```
@@ -63,6 +64,7 @@ uv run sub-tools --tasks transcribe translate dub --audio-file audio.mp3 --langu
 ```bash
 uv run ruff check .
 uv run ruff format --check .
+uv run mypy
 uv run pytest -m "not slow"
 uv run pytest -v -m "not slow"
 ```
@@ -178,6 +180,8 @@ src/sub_tools/
 ├── intelligence/        # Transcription and translation
 │   ├── pipeline.py      # Provider-agnostic prompts + repair/validate loop
 │   ├── retry.py         # Shared exponential backoff helper
+│   ├── audio_input.py   # Shared audio compression and temp-file cleanup
+│   ├── usage.py         # Usage bucket accounting and run-end reporting
 │   ├── gemini.py        # Google/Gemini provider (generate + TTS)
 │   ├── openai.py        # OpenAI provider (generate + TTS)
 │   ├── anthropic.py     # Anthropic text provider
@@ -197,7 +201,7 @@ src/sub_tools/
 - **rich**: Terminal UI and progress bars
 - **ffmpeg** (system dependency): Video/audio conversion and dub assembly
 - **pycountry**: Language code handling
-- **dev dependencies**: `pytest`, `pytest-asyncio`, and `ruff` (`audioop-lts` was removed)
+- **dev dependencies**: `pytest`, `pytest-asyncio`, `ruff`, and `mypy` (`audioop-lts` was removed)
 
 ## Testing
 
@@ -209,6 +213,7 @@ Test coverage focuses on the parts that decide whether output ships:
 - `test_directory.py`: output directory creation and path handling
 - `test_dubber.py`: dub timing decisions (slots, gaps, tempo, speakable text) and runtime guards
 - `test_env_default.py`: `EnvDefault` fallback and `main()` diagnostics
+- `test_evals.py`: eval normalization reuse, path helpers, and dynamic User-Agent
 - `test_evaluation.py`: `sub-tools-eval` metrics, Markdown escaping, CLI output, and eval corpus downloads
 - `test_gemini_provider.py`: Gemini provider retries, TTS, upload lifecycle, and client reuse
 - `test_language.py`: ISO 639-1, ISO 639-3, and BCP-47 language name lookup
@@ -217,6 +222,7 @@ Test coverage focuses on the parts that decide whether output ships:
 - `test_pipeline.py`: atomic writes, retry exhaustion, Anthropic refusal, bounded concurrency, and cancellation
 - `test_provider_selection.py`: explicit provider selection, API keys, and OpenRouter routing/SRT conversion
 - `test_repair.py`: every malformed shape a model actually returned
+- `test_usage.py`: provider usage collection, formatting, bucket helpers, and `main()` reporting
 - `test_validator.py`: what must be rejected, including files a lenient parser accepts
 
 No integration tests for transcription (would require an API key and real audio).
