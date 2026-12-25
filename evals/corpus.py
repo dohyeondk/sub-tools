@@ -17,12 +17,21 @@ import subprocess
 import tempfile
 import urllib.parse
 import urllib.request
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from paths import AUDIO_DIR, MANIFEST, MEDIA_DIR, REFERENCE_DIR, cache_dir
 
+
+def _resolve_version() -> str:
+    try:
+        return version("sub-tools")
+    except PackageNotFoundError:
+        return "0.0.0+local"
+
+
 API = "https://commons.wikimedia.org/w/api.php"
-UA = "sub-tools-eval/0.8 (https://github.com/dohyeondk/sub-tools)"
+UA = f"sub-tools-eval/{_resolve_version()} (https://github.com/dohyeondk/sub-tools)"
 
 # name -> Commons file title
 SAMPLES = {
