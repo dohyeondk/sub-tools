@@ -22,6 +22,7 @@ from openrouter.utils.retries import BackoffStrategy, RetryConfig
 
 from ..config import config
 from ..system.console import info
+from ..system.file import resolve_audio_path
 from .retry import backoff
 
 DEFAULT_AUDIO_MODEL = "google/gemini-2.5-flash"
@@ -132,7 +133,7 @@ def generation_model(with_audio: bool) -> str:
 
 def prepare_audio() -> tuple[str, str]:
     """Read and base64-encode the configured audio file once."""
-    path = config.audio_file
+    path = resolve_audio_path()
     if path not in _audio_cache:
         send_path, extension = _send_file()
         with open(send_path, "rb") as audio:
@@ -298,7 +299,7 @@ def _has_hint(model: str, hints: tuple[str, ...]) -> bool:
 
 
 def _send_file() -> tuple[str, str]:
-    path = config.audio_file
+    path = resolve_audio_path()
     if path not in _send_files:
         send_path, extension = path, _extension(path)
         if os.path.getsize(path) > MAX_FILE_BYTES:

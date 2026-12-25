@@ -241,7 +241,7 @@ class TestDubValidation:
             "2\n00:00:01,000 --> 00:00:02,000\nFirst\n"
         )
         (tmp_path / "en.srt").write_text(srt, encoding="utf-8")
-        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(dubber.config, "output_directory", str(tmp_path))
         monkeypatch.setattr(dubber, "audio_duration", lambda path: 10.0)
 
         called = False
@@ -260,7 +260,7 @@ class TestDubValidation:
     def test_rejects_backwards_cue_before_calling_tts(self, tmp_path, monkeypatch):
         srt = "1\n00:00:05,000 --> 00:00:04,000\nBackwards\n"
         (tmp_path / "en.srt").write_text(srt, encoding="utf-8")
-        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(dubber.config, "output_directory", str(tmp_path))
         monkeypatch.setattr(dubber, "audio_duration", lambda path: 10.0)
 
         called = False
@@ -284,7 +284,7 @@ class TestDubValidation:
             "2\n00:00:55,000 --> 00:00:57,000\nAfter gap\n"
         )
         (tmp_path / "en.srt").write_text(srt, encoding="utf-8")
-        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(dubber.config, "output_directory", str(tmp_path))
         monkeypatch.setattr(dubber, "audio_duration", lambda path: 120.0)
 
         captured = []
@@ -298,10 +298,42 @@ class TestDubValidation:
 
         assert captured == [("en", 2, 120.0)]
 
+    def test_dub_reads_srt_from_output_dir_and_audio_from_cwd(
+        self, tmp_path, monkeypatch
+    ):
+        cwd_dir = tmp_path / "cwd"
+        out_dir = tmp_path / "out"
+        cwd_dir.mkdir()
+        out_dir.mkdir()
+        (cwd_dir / "audio.mp3").write_bytes(b"audio")
+        (out_dir / "en.srt").write_text(
+            "1\n00:00:00,000 --> 00:00:01,000\nHello\n", encoding="utf-8"
+        )
+
+        monkeypatch.chdir(cwd_dir)
+        monkeypatch.setattr(dubber.config, "output_directory", str(out_dir))
+        monkeypatch.setattr(dubber.config, "audio_file", "audio.mp3")
+
+        seen_audio: list[str] = []
+
+        def fake_duration(path: str) -> float:
+            seen_audio.append(path)
+            return 2.0
+
+        async def fake_dub_language(language, spoken, total_duration):
+            pass
+
+        monkeypatch.setattr(dubber, "audio_duration", fake_duration)
+        monkeypatch.setattr(dubber, "_dub_language", fake_dub_language)
+
+        asyncio.run(_dub(["en"]))
+
+        assert seen_audio == ["audio.mp3"]
+
 
 class TestDubLanguageStreaming:
     def test_streams_track_wav_without_bytesio_buffering(self, tmp_path, monkeypatch):
-        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(dubber.config, "output_directory", str(tmp_path))
 
         cue1_pcm = b"\x01\x00" * (SAMPLE_RATE // 2)  # 0.5s
         cue2_pcm = b"\x02\x00" * (SAMPLE_RATE // 2)  # 0.5s
@@ -350,7 +382,7 @@ class TestDubLanguageStreaming:
 
         assert empty_buffers_created == 0
         assert str(encoded["wav_path"]).endswith("track.wav")
-        assert encoded["mp3_path"] == "en.mp3"
+        assert encoded["mp3_path"] == str(tmp_path / "en.mp3")
         assert encoded["channels"] == CHANNELS
         assert encoded["sampwidth"] == SAMPLE_WIDTH
         assert encoded["framerate"] == SAMPLE_RATE

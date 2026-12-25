@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import tempfile
 
-from sub_tools.system.file import should_skip
+from sub_tools.system.file import output_path, resolve_audio_path, should_skip
 
 from ..config import config
 from ..system.console import status, warning
@@ -33,13 +33,14 @@ def download_from_url() -> None:
     if should_skip(config.video_file):
         return
 
+    video_path = output_path(config.video_file)
     tmp_path: str | None = None
     try:
-        tmp_path = _temp_output_path(config.video_file)
+        tmp_path = _temp_output_path(video_path)
         cmd = ["ffmpeg", "-y", "-i", config.url, tmp_path]
         with status("Downloading media..."):
             subprocess.run(cmd, check=True, capture_output=True)
-        os.replace(tmp_path, config.video_file)
+        os.replace(tmp_path, video_path)
         tmp_path = None
     except subprocess.CalledProcessError as e:
         raise RuntimeError(
@@ -57,14 +58,23 @@ def video_to_audio() -> None:
     if should_skip(config.audio_file):
         return
 
+    video_path = output_path(config.video_file)
+    if (
+        not os.path.isabs(config.video_file)
+        and not os.path.exists(video_path)
+        and os.path.exists(config.video_file)
+    ):
+        video_path = config.video_file
+    audio_path = output_path(config.audio_file)
+
     tmp_path: str | None = None
     try:
-        tmp_path = _temp_output_path(config.audio_file)
+        tmp_path = _temp_output_path(audio_path)
         cmd = [
             "ffmpeg",
             "-y",
             "-i",
-            config.video_file,
+            video_path,
             "-vn",
             "-c:a",
             "libmp3lame",
@@ -72,7 +82,7 @@ def video_to_audio() -> None:
         ]
         with status("Converting video to audio..."):
             subprocess.run(cmd, check=True, capture_output=True)
-        os.replace(tmp_path, config.audio_file)
+        os.replace(tmp_path, audio_path)
         tmp_path = None
     except subprocess.CalledProcessError as e:
         raise RuntimeError(
@@ -141,13 +151,15 @@ def media_to_signature() -> None:
         warning("Skipping signature generation: Shazam CLI not available.")
         return
 
+    audio_path = resolve_audio_path()
+    signature_path = output_path(config.signature_file)
     cmd = [
         "shazam",
         "signature",
         "--input",
-        config.audio_file,
+        audio_path,
         "--output",
-        config.signature_file,
+        signature_path,
     ]
 
     try:

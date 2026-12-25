@@ -20,6 +20,7 @@ from google.genai import errors as genai_errors
 from google.genai import types
 
 from ..config import config
+from ..system.file import resolve_audio_path
 from .retry import backoff
 
 DEFAULT_TTS_MODEL = "gemini-2.5-flash-preview-tts"
@@ -186,7 +187,7 @@ def prepare_audio() -> types.File:
     """
     Upload the configured audio file once and reuse it while unchanged and unexpired.
     """
-    path = config.audio_file
+    path = resolve_audio_path()
     stat = os.stat(path)
     cache_key = (os.path.abspath(path), stat.st_size, stat.st_mtime_ns)
     cached = _uploaded_files.get(cache_key)
