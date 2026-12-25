@@ -10,6 +10,7 @@ import pytest
 from sub_tools.config import Config
 from sub_tools.subtitles.validator import (
     SubtitleValidationError,
+    _seconds,
     find_problems,
     parse_strict,
     validate_subtitles,
@@ -59,6 +60,41 @@ class TestMalformedFilesLenientParsersAccept:
 
         assert any("where subtitle text belongs" in e for e in errors)
 
+    @pytest.mark.parametrize(
+        "line",
+        ["11:45,980", "00:11:45,980", "00:10:06:660"],
+    )
+    def test_rejects_bare_stray_timestamp_in_subtitle_text(self, line):
+        content = f"1\n00:12:00,000 --> 00:12:01,500\n{line}\nReal text.\n"
+        errors, _ = find_problems(content)
+
+        assert any("where subtitle text belongs" in e for e in errors)
+
+    @pytest.mark.parametrize(
+        "text",
+        ["1,000,000", "100,000", "12:30.", "01.02.2026"],
+    )
+    def test_accepts_numeric_and_date_subtitle_text(self, text):
+        content = f"1\n00:00:01,000 --> 00:00:03,000\n{text}\n"
+        errors, warnings = find_problems(content)
+
+        assert errors == []
+        assert warnings == []
+
+    @pytest.mark.parametrize(
+        "timestamp",
+        [
+            "00:75:99,000 --> 00:76:00,000",
+            "00:60:00,000 --> 00:60:01,000",
+            "00:00:60,000 --> 00:00:61,000",
+        ],
+    )
+    def test_rejects_out_of_range_clock_values(self, timestamp):
+        content = f"1\n{timestamp}\nText.\n"
+        errors, _ = find_problems(content)
+
+        assert any("malformed timestamp" in e for e in errors)
+
     def test_rejects_block_with_no_text(self):
         content = "1\n00:00:01,000 --> 00:00:03,000\n"
         errors, _ = find_problems(content)
@@ -86,6 +122,14 @@ class TestStrictParser:
         _, errors = parse_strict("   ")
 
         assert errors == ["file is empty"]
+
+    @pytest.mark.parametrize(
+        "stamp",
+        ["00:75:99,000", "00:60:00,000", "00:00:60,000", "00:00:01,1000"],
+    )
+    def test_seconds_rejects_out_of_range_components(self, stamp):
+        with pytest.raises(ValueError, match="out of range"):
+            _seconds(stamp)
 
 
 class TestErrors:
@@ -151,6 +195,46 @@ class TestErrors:
 
         assert errors == []
         assert any("missing 1 of 200" in w for w in warnings)
+
+    def test_rejects_drift_when_one_cue_is_dropped_within_tolerance(self):
+        source = "".join(
+            f"{i}\n00:{i // 60:02d}:{i % 60:02d},000 --> 00:{i // 60:02d}:{i % 60:02d},500\nLine {i}.\n\n"
+            for i in range(1, 201)
+        )
+        lines = []
+        for i in range(1, 201):
+            if i == 100:
+                continue
+            start_ms = 200 if i == 50 else 0
+            lines.append(
+                f"{i}\n00:{i // 60:02d}:{i % 60:02d},{start_ms:03d} --> "
+                f"00:{i // 60:02d}:{i % 60:02d},500\n번역 {i}.\n\n"
+            )
+        translated = "".join(lines)
+        errors, _ = find_problems(translated, reference=source)
+
+        assert any(
+            "moved away from the source timings, first at #50" in e for e in errors
+        )
+
+    def test_rejects_unmatched_drift_when_one_cue_is_dropped_within_tolerance(self):
+        source = "".join(
+            f"{i}\n00:{i // 60:02d}:{(i % 60):02d},000 --> 00:{i // 60:02d}:{(i % 60):02d},500\nLine {i}.\n\n"
+            for i in range(1, 201)
+        )
+        # Drop cue #200 and shift cue #199 forward past MATCH_TOLERANCE_SECONDS.
+        lines = [
+            f"{i}\n00:{i // 60:02d}:{i % 60:02d},000 --> "
+            f"00:{i // 60:02d}:{i % 60:02d},500\n번역 {i}.\n\n"
+            for i in range(1, 199)
+        ]
+        lines.append("199\n00:03:25,000 --> 00:03:25,500\n번역 199.\n\n")
+        translated = "".join(lines)
+        errors, _ = find_problems(translated, reference=source)
+
+        assert any(
+            "moved away from the source timings, first at #199" in e for e in errors
+        )
 
     def test_accepts_translation_with_matching_cue_count(self):
         translated = (
