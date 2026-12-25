@@ -322,7 +322,9 @@ def _run_ffmpeg_to_frames(input_args: list[str], tmpdir: str, index: int) -> byt
     try:
         subprocess.run(cmd, check=True, capture_output=True)
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
-        stderr = e.stderr.decode() if getattr(e, "stderr", None) else str(e)
+        stderr = (
+            e.stderr.decode(errors="replace") if getattr(e, "stderr", None) else str(e)
+        )
         raise RuntimeError(f"ffmpeg failed while preparing a dub segment: {stderr}")
     with wave.open(output, "rb") as wav:
         return wav.readframes(wav.getnframes())
@@ -341,9 +343,33 @@ def _write_silence(out: wave.Wave_write, seconds: float) -> None:
 
 
 def _encode_mp3(wav_path: str, mp3_path: str) -> None:
-    cmd = ["ffmpeg", "-y", "-i", wav_path, "-c:a", "libmp3lame", "-q:a", "4", mp3_path]
+    parent = os.path.dirname(mp3_path) or "."
+    tmp_path: str | None = None
     try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".subtools-", suffix=".mp3", dir=parent)
+        os.close(fd)
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            wav_path,
+            "-c:a",
+            "libmp3lame",
+            "-q:a",
+            "4",
+            tmp_path,
+        ]
         subprocess.run(cmd, check=True, capture_output=True)
+        os.replace(tmp_path, mp3_path)
+        tmp_path = None
     except (subprocess.CalledProcessError, FileNotFoundError) as e:
-        stderr = e.stderr.decode() if getattr(e, "stderr", None) else str(e)
+        stderr = (
+            e.stderr.decode(errors="replace") if getattr(e, "stderr", None) else str(e)
+        )
         raise RuntimeError(f"Failed to encode {mp3_path}: {stderr}")
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
