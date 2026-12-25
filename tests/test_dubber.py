@@ -4,7 +4,9 @@ The dub task's timing decisions and runtime guards, tested without ffmpeg or an 
 
 import asyncio
 import io
+import subprocess
 import wave
+from pathlib import Path
 
 import pytest
 
@@ -15,6 +17,7 @@ from sub_tools.media.dubber import (
     SAMPLE_WIDTH,
     _dub,
     _dub_language,
+    _encode_mp3,
     _speak_with_retry,
     atempo_filter,
     cue_slots,
@@ -361,3 +364,51 @@ class TestDubLanguageStreaming:
             + b"\x00" * (int(round(1.5 * SAMPLE_RATE)) * frame_bytes)
         )
         assert encoded["frames"] == expected
+
+
+class TestEncodeMp3:
+    def test_encodes_via_temp_mp3_and_replaces_destination(self, tmp_path, monkeypatch):
+        wav_path = tmp_path / "track.wav"
+        wav_path.write_bytes(b"wav")
+        mp3_path = tmp_path / "en.mp3"
+        seen_outputs: list[Path] = []
+
+        def fake_run(cmd, check, capture_output):
+            temp_out = Path(cmd[-1])
+            seen_outputs.append(temp_out)
+            temp_out.write_bytes(b"encoded-mp3")
+
+        monkeypatch.setattr(dubber.subprocess, "run", fake_run)
+
+        _encode_mp3(str(wav_path), str(mp3_path))
+
+        assert len(seen_outputs) == 1
+        assert seen_outputs[0].parent == tmp_path
+        assert seen_outputs[0].suffix == ".mp3"
+        assert seen_outputs[0] != mp3_path
+        assert not seen_outputs[0].exists()
+        assert mp3_path.read_bytes() == b"encoded-mp3"
+
+    def test_cleans_up_temp_mp3_on_ffmpeg_failure(self, tmp_path, monkeypatch):
+        wav_path = tmp_path / "track.wav"
+        wav_path.write_bytes(b"wav")
+        mp3_path = tmp_path / "en.mp3"
+        seen_outputs: list[Path] = []
+
+        def fake_run(cmd, check, capture_output):
+            temp_out = Path(cmd[-1])
+            seen_outputs.append(temp_out)
+            temp_out.write_bytes(b"partial-mp3")
+            raise subprocess.CalledProcessError(1, cmd, stderr=b"encode boom \xff")
+
+        monkeypatch.setattr(dubber.subprocess, "run", fake_run)
+
+        with pytest.raises(RuntimeError, match="Failed to encode.*encode boom"):
+            _encode_mp3(str(wav_path), str(mp3_path))
+
+        assert len(seen_outputs) == 1
+        assert seen_outputs[0].parent == tmp_path
+        assert seen_outputs[0].suffix == ".mp3"
+        assert not seen_outputs[0].exists()
+        assert not mp3_path.exists()
+        assert sorted(tmp_path.iterdir()) == [wav_path]
