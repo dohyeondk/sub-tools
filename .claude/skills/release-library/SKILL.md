@@ -19,7 +19,7 @@ Use this skill from the repository root to make an auditable `sub-tools` release
 1. Review `git log PREVIOUS_TAG..HEAD` and the relevant diff to understand what the release contains.
 2. Update only the project version in `pyproject.toml` unless the user requests other release changes.
 3. Run `uv sync` immediately after changing `pyproject.toml`; commit the resulting `uv.lock` update with it.
-4. Run `uv run pytest -m "not slow"`, `uv build`, and `git diff --check`. Inspect the staged diff and verify that the package version in both `pyproject.toml` and `uv.lock` is the candidate version.
+4. Run `uv run ruff check .`, `uv run ruff format --check .`, `uv run pytest -m "not slow"`, `uv build`, and `git diff --check`. Inspect the staged diff and verify that the package version in both `pyproject.toml` and `uv.lock` is the candidate version.
 5. Remove or leave ignored build artifacts as the repository conventions require. Never stage generated files that are not part of the release.
 
 Do not create a tag or GitHub release when code or build validation fails. If a test fails only because a documented third-party fixture or network service is unavailable, capture the exact error, run the remaining local tests, and proceed only when the user has explicitly authorized the release; report the caveat.

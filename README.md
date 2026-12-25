@@ -91,6 +91,10 @@ uv run sub-tools --tasks transcribe translate dub --audio-file audio.mp3 --langu
 uv run sub-tools -i https://example.com/video.mp4 --languages en --output my-subtitles
 ```
 
+Pass an absolute path or place local `--audio-file` / `--video-file` media files in
+`--output` (default `output/`); relative paths matching a file in the current directory
+are also supported.
+
 ### Choosing a provider
 
 Use `--provider` to choose `google`, `anthropic`, `openai`, or `openrouter`, and
@@ -231,8 +235,10 @@ For the reproducible evaluation harness and commands, see
 
 ```shell
 docker build -t sub-tools .
-docker run -v $(pwd)/output:/app/output sub-tools sub-tools --gemini-api-key GEMINI_API_KEY -i URL -l en
+docker run -e GEMINI_API_KEY="$GEMINI_API_KEY" -v "$(pwd)/output:/app/output" sub-tools sub-tools -i URL -l en
 ```
+
+Passing the key via `-e` keeps it out of container command-line arguments.
 
 ## 🤝 Contributing
 
@@ -256,7 +262,9 @@ uv run pytest -m "not slow"
 ```
 
 The evaluation metrics have unit tests in `tests/test_evaluation.py` and do not require
-an API key or an audio file.
+an API key or an audio file. Media download/conversion tests live in
+`tests/test_converter.py` (the live HLS stream test is marked `slow` and skipped by
+`-m "not slow"`). Run `uv run pytest -m slow` only when testing against the network.
 
 ## 📝 License
 
