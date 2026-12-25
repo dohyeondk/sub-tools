@@ -20,15 +20,14 @@ FENCE = re.compile(r"^\s*```[a-zA-Z]*\s*$", re.M)
 # A cue line, tolerating the separators models actually produce.
 CUE = re.compile(r"^(?P<start>[\d:,.]+)\s*-->\s*(?P<end>[\d:,.]+)\s*$")
 
-# HH:MM:SS,mmm or MM:SS,mmm, with ':' '.' or ',' before the milliseconds.
+# HH:MM:SS,mmm (accepting ':' '.' or ',' before the milliseconds) or MM:SS,mmm
+# (requiring ',' or '.' before milliseconds so HH:MM:SS is not misread).
 FULL_STAMP = re.compile(r"^(\d{1,3})[:,.](\d{1,2})[:,.](\d{1,2})[:,.](\d{1,3})$")
-SHORT_STAMP = re.compile(r"^(\d{1,2})[:,.](\d{1,2})[:,.](\d{1,3})$")
+SHORT_STAMP = re.compile(r"^(\d{1,2})[:,.](\d{1,2})[,.](\d{1,3})$")
 
 # A timestamp whose end time landed on the following line.
 DANGLING = re.compile(r"^[\d:,.]+\s*-->\s*$")
 BARE = re.compile(r"^[\d:,.]+$")
-
-MIN_CUE_SECONDS = 0.05
 
 
 def repair_subtitles(
@@ -74,10 +73,15 @@ def repair_subtitles(
     # inventing a timestamp can silently move real words or drop the tail of a
     # transcription. Strict validation will reject them and make the model try
     # again.
-    kept = [cue for cue in cues if abs(cue["end"] - cue["start"]) > MIN_CUE_SECONDS]
+    kept = [cue for cue in cues if cue["end"] != cue["start"]]
     if len(kept) != len(cues):
         notes.append(f"dropped {len(cues) - len(kept)} zero-length cue(s)")
     cues = kept
+
+    ordered = sorted(cues, key=lambda cue: cue["start"])
+    if ordered != cues:
+        notes.append("reordered cues by start time")
+    cues = ordered
 
     cues, clamped = _clamp_backwards_ends(cues, duration)
     if clamped:
@@ -88,11 +92,7 @@ def repair_subtitles(
         if restored:
             notes.append(f"restored {restored} timestamp(s) from the source subtitles")
 
-    ordered = sorted(cues, key=lambda cue: cue["start"])
-    if ordered != cues:
-        notes.append("reordered cues by start time")
-
-    return _render(ordered), notes
+    return _render(cues), notes
 
 
 def _unwrap_json_envelope(text: str) -> tuple[str, bool]:
@@ -311,6 +311,8 @@ def _seconds(stamp: str) -> float | None:
             return None
         hours = 0
         minutes, seconds, milliseconds = (int(g) for g in match.groups())
+    if not (0 <= minutes < 60 and 0 <= seconds < 60 and 0 <= milliseconds < 1000):
+        return None
     return hours * 3600 + minutes * 60 + seconds + milliseconds / 1000
 
 

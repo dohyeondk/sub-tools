@@ -6,7 +6,7 @@ Every case here is a shape a model actually returned, not an invented one.
 
 import pytest
 
-from sub_tools.subtitles.repair import repair_subtitles
+from sub_tools.subtitles.repair import _seconds, repair_subtitles
 from sub_tools.subtitles.validator import find_problems, parse_strict
 
 
@@ -79,6 +79,17 @@ class TestTimestampSyntax:
         assert len(cues(repaired)) == 2
         assert any("blank line" in note for note in notes)
 
+    def test_rejects_hh_mm_ss_as_short_stamp(self):
+        assert _seconds("01:02:03") is None
+        repaired, _ = repair_subtitles("1\n01:02:03 --> 01:02:05\nText.\n")
+        assert repaired == ""
+
+    @pytest.mark.parametrize("stamp", ["00:75:00,000", "00:00:65,000"])
+    def test_rejects_out_of_bounds_clock_values(self, stamp):
+        assert _seconds(stamp) is None
+        repaired, _ = repair_subtitles(f"1\n{stamp} --> 01:00:00,000\nText.\n")
+        assert repaired == ""
+
 
 class TestStructuralDamage:
     """Damage that changes which timestamp belongs to which line."""
@@ -106,6 +117,19 @@ class TestStructuralDamage:
         repaired, _ = repair_subtitles(content)
 
         assert [c.text for c in cues(repaired)] == ["Keep."]
+
+    def test_preserves_short_cue_while_dropping_zero_length_cue(self):
+        content = (
+            "1\n00:00:01,000 --> 00:00:01,000\nZero.\n\n"
+            "2\n00:00:02,000 --> 00:00:02,040\nShort.\n"
+        )
+        repaired, notes = repair_subtitles(content)
+
+        result = cues(repaired)
+        assert [c.text for c in result] == ["Short."]
+        assert result[0].start == pytest.approx(2.0)
+        assert result[0].end == pytest.approx(2.04)
+        assert any("dropped 1 zero-length cue(s)" in note for note in notes)
 
     def test_reorders_out_of_sequence_cues(self):
         content = (
@@ -203,6 +227,25 @@ class TestTranslationReference:
         assert result[0].text == "둘."
         assert any("restored" in note for note in notes)
 
+    def test_aligns_out_of_order_cues_against_reference(self):
+        source = (
+            "1\n00:00:01,000 --> 00:00:03,000\nOne.\n\n"
+            "2\n00:00:04,000 --> 00:00:06,000\nTwo.\n\n"
+            "3\n00:00:07,000 --> 00:00:09,000\nThree.\n"
+        )
+        translated = (
+            "1\n00:00:07,200 --> 00:00:09,000\n셋.\n\n"
+            "2\n00:00:04,200 --> 00:00:06,000\n둘.\n"
+        )
+        repaired, notes = repair_subtitles(translated, reference=source)
+
+        result = cues(repaired)
+        assert [c.text for c in result] == ["둘.", "셋."]
+        assert result[0].start == pytest.approx(4.0)
+        assert result[1].start == pytest.approx(7.0)
+        assert any("reordered" in note for note in notes)
+        assert any("restored 2 timestamp(s)" in note for note in notes)
+
 
 class TestClampBackwardsEnds:
     """A backwards end is corrupt; the next cue's start is the only safe end."""
@@ -235,6 +278,22 @@ class TestClampBackwardsEnds:
         repaired, _ = repair_subtitles(content)
         errors, _ = find_problems(repaired)
         assert any("ends before it starts" in error for error in errors)
+
+    def test_out_of_order_backwards_cue_is_clamped_after_sorting(self):
+        content = (
+            "1\n00:00:05,500 --> 00:00:07,000\nThird\n\n"
+            "2\n00:00:01,000 --> 00:00:03,000\nFirst\n\n"
+            "3\n00:00:03,000 --> 00:00:02,000\nBackwards\n"
+        )
+        repaired, notes = repair_subtitles(content)
+
+        result = cues(repaired)
+        assert [c.text for c in result] == ["First", "Backwards", "Third"]
+        assert "00:00:03,000 --> 00:00:05,500" in repaired
+        assert any("reordered" in note for note in notes)
+        assert any("clamped 1 cue(s)" in note for note in notes)
+        errors, _ = find_problems(repaired)
+        assert errors == []
 
 
 class TestJsonEnvelope:
