@@ -1,3 +1,4 @@
+import asyncio
 import os
 import subprocess
 from types import SimpleNamespace
@@ -17,12 +18,16 @@ class _FakeClient:
             transcriptions=SimpleNamespace(create=transcribe),
             speech=SimpleNamespace(create=speech),
         )
+        self.closed = False
 
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, exc_type, exc, tb):
         return False
+
+    async def close(self):
+        self.closed = True
 
 
 def _timeout_error() -> openai.APITimeoutError:
@@ -32,10 +37,12 @@ def _timeout_error() -> openai.APITimeoutError:
 
 @pytest.fixture(autouse=True)
 def _reset_provider_state(monkeypatch):
+    openai_provider.reset_clients()
     monkeypatch.setattr(openai_provider, "_send_files", {})
     monkeypatch.setattr(openai_provider, "_audio_cache", {})
     monkeypatch.setattr(openai_provider, "_temp_files", set())
     monkeypatch.setattr(openai_provider, "usage", {})
+    monkeypatch.setattr(config, "provider", "openai")
     monkeypatch.setattr(config, "openai_api_key", "test-key")
     monkeypatch.setattr(config, "model", "gpt-5.6-luna")
     monkeypatch.setattr(config, "audio_model", None)
@@ -43,6 +50,8 @@ def _reset_provider_state(monkeypatch):
     monkeypatch.setattr(config, "tts_voice", None)
     monkeypatch.setattr(config, "source_language", "en")
     monkeypatch.setattr(config, "retry", 3)
+    yield
+    openai_provider.reset_clients()
 
 
 def test_compress_deletes_temp_file_and_replaces_invalid_stderr(tmp_path, monkeypatch):
@@ -364,3 +373,107 @@ async def test_transcribe_via_api_normalizes_bcp47_language(
     await openai_provider._transcribe_via_api("whisper-1")
 
     assert captured["language"] == expected
+
+
+@pytest.mark.asyncio
+async def test_generate_and_speak_reuse_client_within_same_loop(monkeypatch):
+    created = []
+
+    async def fake_create(**kwargs):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))],
+            usage=None,
+        )
+
+    async def fake_speech(**kwargs):
+        return SimpleNamespace(read=lambda: b"wav-bytes")
+
+    def make_client(api_key):
+        client = _FakeClient(create=fake_create, speech=fake_speech)
+        created.append((api_key, client))
+        return client
+
+    monkeypatch.setattr(openai_provider, "AsyncOpenAI", make_client)
+
+    assert await openai_provider.generate("sys", text="hi", with_audio=False) == "ok"
+    assert await openai_provider.speak("Hello", "English") == b"wav-bytes"
+    assert len(created) == 1
+    assert created[0][0] == "test-key"
+    assert created[0][1].closed is False
+
+
+@pytest.mark.asyncio
+async def test_get_client_creates_fresh_client_for_different_api_key(monkeypatch):
+    created = []
+
+    def make_client(api_key):
+        client = _FakeClient()
+        created.append((api_key, client))
+        return client
+
+    monkeypatch.setattr(openai_provider, "AsyncOpenAI", make_client)
+
+    first = openai_provider._get_client()
+    assert openai_provider._get_client() is first
+
+    monkeypatch.setattr(config, "openai_api_key", "other-key")
+    second = openai_provider._get_client()
+    assert second is not first
+    assert len(created) == 2
+
+    monkeypatch.setattr(config, "openai_api_key", "test-key")
+    assert openai_provider._get_client() is first
+    assert len(created) == 2
+
+
+def test_get_client_creates_fresh_client_for_different_loop_and_prunes_closed(
+    monkeypatch,
+):
+    created = []
+
+    def make_client(api_key):
+        client = _FakeClient()
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(openai_provider, "AsyncOpenAI", make_client)
+
+    async def fetch():
+        return openai_provider._get_client()
+
+    first = asyncio.run(fetch())
+    assert len(openai_provider._clients) == 1
+
+    second = asyncio.run(fetch())
+    assert second is not first
+    assert len(created) == 2
+    # The closed loop's entry was pruned when the second loop requested a client.
+    assert len(openai_provider._clients) == 1
+
+
+def test_close_clients_closes_current_loop_and_prunes_closed(monkeypatch):
+    created = []
+
+    def make_client(api_key):
+        client = _FakeClient()
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(openai_provider, "AsyncOpenAI", make_client)
+
+    stale = asyncio.run(_get_openai_client())
+
+    async def run_and_close():
+        active = openai_provider._get_client()
+        await openai_provider.close_clients()
+        return active
+
+    active = asyncio.run(run_and_close())
+
+    assert stale.closed is False
+    assert active.closed is True
+    assert openai_provider._clients == {}
+
+
+async def _get_openai_client():
+    return openai_provider._get_client()

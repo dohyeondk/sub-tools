@@ -3,7 +3,7 @@ OpenAI provider: one subtitle request, one text-to-speech request.
 
 Selected by naming an OpenAI model, e.g. --model gpt-5.6-luna. Text models
 cannot hear audio, so requests that need it are routed to an audio model
-(gpt-audio-1.5 unless --audio-model says otherwise) while the selected model
+(whisper-1 unless --audio-model says otherwise) while the selected model
 keeps the text-only work, such as translation.
 
 The audio is inlined into each request as base64 rather than uploaded, so
@@ -57,6 +57,48 @@ COMPRESS_SAMPLE_RATE = 16_000
 usage: dict[str, dict] = {}
 
 _audio_cache: dict[str, tuple[str, str]] = {}
+_clients: dict[
+    tuple[str | None, int], tuple[asyncio.AbstractEventLoop, AsyncOpenAI]
+] = {}
+
+
+def _prune_closed_clients() -> None:
+    """Drop cached clients bound to event loops that have already closed."""
+    for key, (loop, _client) in list(_clients.items()):
+        if loop.is_closed():
+            _clients.pop(key, None)
+
+
+def _get_client() -> AsyncOpenAI:
+    """Return a reusable AsyncOpenAI client for the current event loop and API key."""
+    loop = asyncio.get_running_loop()
+    _prune_closed_clients()
+    key = (config.api_key, id(loop))
+    entry = _clients.get(key)
+    if entry is not None and entry[0] is loop:
+        return entry[1]
+    client = AsyncOpenAI(api_key=config.api_key)
+    _clients[key] = (loop, client)
+    return client
+
+
+async def close_clients() -> None:
+    """Close cached clients for the current event loop and prune closed loops."""
+    current_loop = asyncio.get_running_loop()
+    to_close: list[AsyncOpenAI] = []
+    for key, (loop, client) in list(_clients.items()):
+        if loop.is_closed():
+            _clients.pop(key, None)
+        elif loop is current_loop:
+            _clients.pop(key, None)
+            to_close.append(client)
+    for client in to_close:
+        await client.close()
+
+
+def reset_clients() -> None:
+    """Clear the cached client registry without closing underlying transports."""
+    _clients.clear()
 
 
 def accepts_audio() -> bool:
@@ -244,32 +286,32 @@ async def generate(
     kwargs = {"modalities": ["text"]} if with_audio else {}
 
     retries = max(1, config.retry)
-    async with AsyncOpenAI(api_key=config.api_key) as client:
-        for attempt in range(retries):
-            try:
-                response = await client.chat.completions.create(
-                    model=model,
-                    messages=[
-                        {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": content},
-                    ],
-                    **kwargs,
-                )
-                _record_usage(model, response.usage)
-                if not response.choices:
-                    return None
-                return response.choices[0].message.content
+    client = _get_client()
+    for attempt in range(retries):
+        try:
+            response = await client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_instruction},
+                    {"role": "user", "content": content},
+                ],
+                **kwargs,
+            )
+            _record_usage(model, response.usage)
+            if not response.choices:
+                return None
+            return response.choices[0].message.content
 
-            except (
-                openai.RateLimitError,
-                openai.InternalServerError,
-                openai.APIConnectionError,
-                openai.APITimeoutError,
-            ) as e:
-                if attempt < retries - 1:
-                    await asyncio.sleep(backoff(attempt))
-                    continue
-                raise e
+        except (
+            openai.RateLimitError,
+            openai.InternalServerError,
+            openai.APIConnectionError,
+            openai.APITimeoutError,
+        ) as e:
+            if attempt < retries - 1:
+                await asyncio.sleep(backoff(attempt))
+                continue
+            raise e
 
     return None
 
@@ -287,33 +329,31 @@ async def _transcribe_via_api(model: str) -> Optional[str]:
     language = _whisper_language(config.source_language)
     retries = max(1, config.retry)
 
-    async with AsyncOpenAI(api_key=config.api_key) as client:
-        for attempt in range(retries):
-            try:
-                with open(send_path, "rb") as f:
-                    result = await client.audio.transcriptions.create(
-                        model=model,
-                        file=f,
-                        response_format="srt",
-                        language=language,
-                    )
-                bucket = _bucket(model)
-                bucket["requests"] += 1
-                bucket["transcribe_seconds"] += audio_duration(config.audio_file) or 0
-                return (
-                    result if isinstance(result, str) else getattr(result, "text", None)
+    client = _get_client()
+    for attempt in range(retries):
+        try:
+            with open(send_path, "rb") as f:
+                result = await client.audio.transcriptions.create(
+                    model=model,
+                    file=f,
+                    response_format="srt",
+                    language=language,
                 )
+            bucket = _bucket(model)
+            bucket["requests"] += 1
+            bucket["transcribe_seconds"] += audio_duration(config.audio_file) or 0
+            return result if isinstance(result, str) else getattr(result, "text", None)
 
-            except (
-                openai.RateLimitError,
-                openai.InternalServerError,
-                openai.APIConnectionError,
-                openai.APITimeoutError,
-            ) as e:
-                if attempt < retries - 1:
-                    await asyncio.sleep(backoff(attempt))
-                    continue
-                raise e
+        except (
+            openai.RateLimitError,
+            openai.InternalServerError,
+            openai.APIConnectionError,
+            openai.APITimeoutError,
+        ) as e:
+            if attempt < retries - 1:
+                await asyncio.sleep(backoff(attempt))
+                continue
+            raise e
 
     return None
 
@@ -334,9 +374,9 @@ async def speak(text: str, language: str) -> bytes:
             f"Speak naturally in {language}, matching the pace of subtitles."
         )
 
-    async with AsyncOpenAI(api_key=config.api_key) as client:
-        response = await client.audio.speech.create(**kwargs)
-        data = response.read()
+    client = _get_client()
+    response = await client.audio.speech.create(**kwargs)
+    data = response.read()
 
     bucket = _bucket(model)
     bucket["requests"] += 1
