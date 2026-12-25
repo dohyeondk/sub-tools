@@ -11,6 +11,7 @@ import asyncio
 import atexit
 import base64
 import os
+import re
 import subprocess
 import tempfile
 from typing import Any
@@ -66,11 +67,14 @@ _RETRYABLE_ERRORS = (
     errors.EdgeNetworkTimeoutResponseError,
     errors.ProviderOverloadedResponseError,
 )
+_UNSUPPORTED_WAV_STATUS_CODES = frozenset({400, 422})
+_FORMAT_ERROR_RE = re.compile(r"response_format|(?<![a-z])format(?![a-z])|\bwav\b")
 
 usage: dict[str, dict] = {}
 _send_files: dict[str, tuple[str, str]] = {}
 _audio_cache: dict[str, tuple[str, str]] = {}
 _temp_files: set[str] = set()
+_mp3_fallback_models: set[str] = set()
 
 
 def _remove_temp_file(path: str) -> None:
@@ -228,13 +232,31 @@ async def _transcribe_via_api(model: str) -> str | None:
 async def speak(text: str, language: str) -> bytes:
     """Generate speech through OpenRouter's TTS endpoint."""
     model = config.tts_model or DEFAULT_TTS_MODEL
+    voice = config.tts_voice or DEFAULT_TTS_VOICE
+    response_format = "mp3" if model in _mp3_fallback_models else "wav"
+
     async with _client() as client:
-        response = await client.tts.create_speech_async(
-            model=model,
-            input=text,
-            voice=config.tts_voice or DEFAULT_TTS_VOICE,
-            response_format="mp3",
-        )
+        try:
+            response = await client.tts.create_speech_async(
+                model=model,
+                input=text,
+                voice=voice,
+                response_format=response_format,
+            )
+        except Exception as error:
+            if response_format != "wav" or not _is_unsupported_wav_error(error):
+                raise
+            if model not in _mp3_fallback_models:
+                info(
+                    f"{model} rejected WAV TTS output; falling back to MP3 for remaining cues"
+                )
+                _mp3_fallback_models.add(model)
+            response = await client.tts.create_speech_async(
+                model=model,
+                input=text,
+                voice=voice,
+                response_format="mp3",
+            )
         await response.aread()
         data = response.content
 
@@ -242,6 +264,20 @@ async def speak(text: str, language: str) -> bytes:
     bucket["requests"] += 1
     bucket["tts_characters"] += len(text)
     return data
+
+
+def _is_unsupported_wav_error(error: BaseException) -> bool:
+    """Whether an error indicates the SDK or provider rejected WAV output."""
+    if isinstance(error, ValueError):
+        detail = str(error)
+    elif (
+        isinstance(error, errors.OpenRouterError)
+        and error.status_code in _UNSUPPORTED_WAV_STATUS_CODES
+    ):
+        detail = f"{error.message} {error.body}"
+    else:
+        return False
+    return bool(_FORMAT_ERROR_RE.search(detail.lower()))
 
 
 def _client() -> OpenRouter:
